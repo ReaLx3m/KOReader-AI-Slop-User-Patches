@@ -1,0 +1,44 @@
+diff --git a/packages/types/src/koreader.ts b/packages/types/src/koreader.ts
+index e8a8c77..5db9298 100644
+--- a/packages/types/src/koreader.ts
++++ b/packages/types/src/koreader.ts
+@@ -2,6 +2,7 @@ import type { ReadAloudDeliveryPreference, ReadAloudDeliveryVariant, DeliveryArt
+ import type { HighlightOfTheDayWidgetData, ReadingGoalWidgetData, ReadingStreakWidgetData } from "./dashboard";
+ import type { SeriesIndex } from "./series-index";
+ import type { AchievementRarity } from "./achievement";
++import type { BookCommunityRating } from "./metadata-fetch";
+ 
+ /** Longest name a user can give a KOReader device. */
+ export const KOREADER_DEVICE_NAME_MAX_LENGTH = 100;
+@@ -383,6 +384,15 @@ export interface KoreaderCatalogBookDetail extends KoreaderCatalogBookListItem {
+   libraryId: number;
+   libraryName: string;
+   rating: number | null;
++  /**
++   * Per-provider community ratings (Hardcover, Goodreads, Amazon, iTunes,
++   * etc.) already collected server-side for this book (see
++   * BookDetailDto.communityRatings) but never previously surfaced to the
++   * KOReader plugin -- only the user's own `rating` above was. Exposed
++   * here, unfiltered, so a client can pick whichever provider it wants to
++   * display (e.g. a hero "community rating" row) instead of guessing.
++   */
++  communityRatings: BookCommunityRating[];
+   pageCount: number | null;
+   collections: { id: number; name: string }[];
+   genres: string[];
+diff --git a/server/src/modules/koreader/koreader-catalog.service.ts b/server/src/modules/koreader/koreader-catalog.service.ts
+index 0a55cab..cf9cc76 100644
+--- a/server/src/modules/koreader/koreader-catalog.service.ts
++++ b/server/src/modules/koreader/koreader-catalog.service.ts
+@@ -1306,6 +1306,11 @@ export class KoreaderCatalogService {
+       libraryId: detail.libraryId,
+       libraryName: detail.libraryName,
+       rating: detail.rating,
++      // See the field's doc comment in packages/types/src/koreader.ts --
++      // detail.communityRatings already carries every provider's rating
++      // (BookDetailDto), this just forwards it to the KOReader plugin
++      // for the first time instead of dropping it on the floor here.
++      communityRatings: detail.communityRatings,
+       pageCount: detail.pageCount,
+       collections: detail.collections,
+       genres: detail.genres,

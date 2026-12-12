@@ -1,0 +1,701 @@
+diff --git a/packages/types/src/koreader.ts b/packages/types/src/koreader.ts
+index e410614..74c12b5 100644
+--- a/packages/types/src/koreader.ts
++++ b/packages/types/src/koreader.ts
+@@ -208,7 +208,7 @@ export interface TestKoreaderConnectionResult {
+ }
+ 
+ export type KoreaderCatalogSection =
+-  "libraries" | "collections" | "smart-scopes" | "authors" | "series" | "search" | "recent" | "all-books" | "continue-reading";
++  "libraries" | "collections" | "smart-scopes" | "authors" | "series" | "top-folders" | "search" | "recent" | "all-books" | "continue-reading";
+ 
+ export type KoreaderCatalogSort = "title" | "author" | "published" | "recently_added" | "recently_updated" | "recently_read" | "series";
+ 
+@@ -289,6 +289,12 @@ export interface KoreaderCatalogEntry {
+   expectedCount?: number | null;
+   /** Jump-bucket key of this entry's sort key, identical to the key its bucket carries. */
+   letter?: string;
++  /** Libraries entries: the library lists one tile per top folder at its top level. */
++  groupsByTopFolder?: boolean;
++  /** Top-folders entries: how many series the folder holds, and the series id when it holds exactly one and nothing else. */
++  seriesCount?: number;
++  singleSeriesId?: number | null;
++  lastAddedAt?: string | null;
+ }
+ 
+ export interface KoreaderCatalogFile {
+@@ -624,7 +630,8 @@ export type KoreaderPluginCapability =
+   | "catalogPublishedSort"
+   | "sidecarState"
+   | "annotationPendingBooks"
+-  | "catalogBooksQuery";
++  | "catalogBooksQuery"
++  | "catalogTopFolders";
+ 
+ export interface KoreaderPluginVersionInfo {
+   pluginVersion: string;
+diff --git a/server/src/modules/koreader/dto/koreader-catalog-query.dto.test.ts b/server/src/modules/koreader/dto/koreader-catalog-query.dto.test.ts
+index 107fa3c..fcf656a 100644
+--- a/server/src/modules/koreader/dto/koreader-catalog-query.dto.test.ts
++++ b/server/src/modules/koreader/dto/koreader-catalog-query.dto.test.ts
+@@ -97,6 +97,27 @@ describe('KoreaderCatalogSectionQueryDto', () => {
+   });
+ });
+ 
++describe('top folder parameters', () => {
++  it('keeps the folder name exactly as sent', async () => {
++    const dto = plainToInstance(KoreaderCatalogBooksQueryDto, { libraryId: '7', group: ' Odd: Name ' });
++
++    await expect(validate(dto)).resolves.toHaveLength(0);
++    expect(dto.group).toBe(' Odd: Name ');
++    expect(dto.libraryId).toBe(7);
++  });
++
++  it('rejects a folder name longer than a file name can be', async () => {
++    const dto = plainToInstance(KoreaderCatalogBooksQueryDto, { group: 'x'.repeat(256) });
++
++    await expect(validate(dto)).resolves.not.toHaveLength(0);
++  });
++
++  it('accepts a library on a section request and rejects a non-positive one', async () => {
++    await expect(validate(plainToInstance(KoreaderCatalogSectionQueryDto, { libraryId: '7' }))).resolves.toHaveLength(0);
++    await expect(validate(plainToInstance(KoreaderCatalogSectionQueryDto, { libraryId: '0' }))).resolves.not.toHaveLength(0);
++  });
++});
++
+ describe('KoreaderCatalogBooksQueryDto sorting', () => {
+   it('accepts publication-date sorting in either direction', async () => {
+     for (const order of ['asc', 'desc']) {
+diff --git a/server/src/modules/koreader/dto/koreader-catalog-query.dto.ts b/server/src/modules/koreader/dto/koreader-catalog-query.dto.ts
+index 9774a93..0fbc7c7 100644
+--- a/server/src/modules/koreader/dto/koreader-catalog-query.dto.ts
++++ b/server/src/modules/koreader/dto/koreader-catalog-query.dto.ts
+@@ -148,6 +148,13 @@ export class KoreaderCatalogBooksQueryDto {
+   @Min(1)
+   seriesId?: number;
+ 
++  // A top folder name, verbatim: never trimmed, since a folder may start or end with a blank.
++  // Only narrows a library that groups by top folder.
++  @IsOptional()
++  @IsString()
++  @MaxLength(255)
++  group?: string;
++
+   // Jump buckets cost a pass over the whole filtered set, so they are computed
+   // only on request and only for the title and author sorts.
+   @IsOptional()
+@@ -280,6 +287,13 @@ export class KoreaderCatalogSectionQueryDto {
+   @Min(1)
+   page?: number = 1;
+ 
++  // Read by the top-folders section only; other sections ignore it.
++  @IsOptional()
++  @Type(() => Number)
++  @IsInt()
++  @Min(1)
++  libraryId?: number;
++
+   // As on the books list: the first entry of the page, winning over page.
+   @IsOptional()
+   @Type(() => Number)
+diff --git a/server/src/modules/koreader/koreader-catalog.service.test.ts b/server/src/modules/koreader/koreader-catalog.service.test.ts
+index a6ab6b5..ea457fa 100644
+--- a/server/src/modules/koreader/koreader-catalog.service.test.ts
++++ b/server/src/modules/koreader/koreader-catalog.service.test.ts
+@@ -197,6 +197,8 @@ function makeService(
+     countUserCollections: vi.fn().mockResolvedValue(1),
+     countUserSmartScopes: vi.fn().mockResolvedValue(1),
+     getAccessibleLibraryIds: vi.fn().mockResolvedValue([1]),
++    findTopFolderLibraryIds: vi.fn().mockResolvedValue(new Set<number>()),
++    getTopFolderPage: vi.fn().mockResolvedValue({ items: [], total: 0 }),
+     getBookManifestPage: vi.fn().mockResolvedValue({ rows: [], hasNext: false }),
+     getRandomBooks: vi.fn().mockResolvedValue([]),
+     countVisibleAuthors: vi.fn().mockResolvedValue(0),
+@@ -1630,10 +1632,140 @@ describe('KoreaderCatalogService', () => {
+         section: 'libraries',
+         count: 5,
+         booksHref: '/api/v1/koreader/plugin/catalog/books?sort=title&libraryId=51',
++        groupsByTopFolder: false,
+       });
+     });
+   });
+ 
++  describe('top folders', () => {
++    const at = new Date('2026-04-15T00:00:00.000Z');
++    const folder = (overrides: Record<string, unknown> = {}) => ({
++      name: 'Chew',
++      bookCount: 61,
++      seriesCount: 3,
++      singleSeriesId: null,
++      lastAddedAt: '2026-04-01',
++      previews: [{ id: 9, title: 'Chew 001', hasCover: true, seriesIndex: '1', addedAt: at, updatedAt: at }],
++      ...overrides,
++    });
++
++    it('flags only the libraries that group by top folder', async () => {
++      const { service, opdsBookService } = makeService();
++      opdsBookService.getAccessibleLibraries.mockResolvedValueOnce([
++        { id: 1, name: 'Books', bookCount: 1 },
++        { id: 7, name: 'Comics', bookCount: 1 },
++      ]);
++      opdsBookService.findTopFolderLibraryIds.mockResolvedValueOnce(new Set([7]));
++
++      const res = await service.getSectionEntries(makeUser({ id: 7 }), 'libraries');
++
++      expect(opdsBookService.findTopFolderLibraryIds).toHaveBeenCalledWith([1, 7]);
++      expect(res.items.map((item) => item.groupsByTopFolder)).toEqual([false, true]);
++    });
++
++    it('maps a folder to a tile with covers, counts and a drill link that keeps the name verbatim', async () => {
++      const { service, opdsBookService } = makeService();
++      opdsBookService.getTopFolderPage.mockResolvedValueOnce({ items: [folder({ name: 'Odd: Name & Co' })], total: 1 });
++      const user = makeUser({ id: 7 });
++
++      const res = await service.getSectionEntries(user, 'top-folders', { libraryId: 7, size: 60, offset: 0 });
++
++      expect(opdsBookService.getTopFolderPage).toHaveBeenCalledWith(
++        7,
++        { libraryId: 7, q: undefined, limit: 60, offset: 0, sort: 'name' },
++        false,
++        user.contentFilters,
++      );
++      expect(res.section).toBe('top-folders');
++      expect(res.items).toHaveLength(1);
++      expect(res.items[0]).toEqual(
++        expect.objectContaining({
++          id: 'Odd: Name & Co',
++          title: 'Odd: Name & Co',
++          section: 'top-folders',
++          count: 61,
++          seriesCount: 3,
++          singleSeriesId: null,
++          lastAddedAt: '2026-04-01',
++          booksHref: '/api/v1/koreader/plugin/catalog/books?sort=series&libraryId=7&group=Odd%3A+Name+%26+Co',
++        }),
++      );
++      expect(res.items[0]!.previewBooks).toEqual([
++        expect.objectContaining({ id: 9, hasCover: true, thumbnailUrl: '/api/v1/koreader/plugin/catalog/books/9/thumbnail' }),
++      ]);
++      expect(res).toEqual(expect.objectContaining({ total: 1, size: 60, offset: 0, hasNext: false, hasPrevious: false, filter: null }));
++      expect(res).not.toHaveProperty('buckets');
++    });
++
++    it('carries the single series id so the plugin can skip a level', async () => {
++      const { service, opdsBookService } = makeService();
++      opdsBookService.getTopFolderPage.mockResolvedValueOnce({ items: [folder({ seriesCount: 1, singleSeriesId: 42 })], total: 1 });
++
++      const res = await service.getSectionEntries(makeUser({ id: 7 }), 'top-folders', { libraryId: 7 });
++
++      expect(res.items[0]).toEqual(expect.objectContaining({ seriesCount: 1, singleSeriesId: 42 }));
++    });
++
++    it('pages by offset and keeps the library in the links', async () => {
++      const { service, opdsBookService } = makeService();
++      opdsBookService.getTopFolderPage.mockResolvedValueOnce({ items: [folder()], total: 150 });
++
++      const res = await service.getSectionEntries(makeUser({ id: 7 }), 'top-folders', { libraryId: 7, size: 60, offset: 60 });
++
++      expect(res).toEqual(expect.objectContaining({ page: 2, offset: 60, hasNext: true, hasPrevious: true }));
++      expect(res.nextUrl).toBe('/api/v1/koreader/plugin/catalog/sections/top-folders?libraryId=7&offset=120&size=60');
++      expect(res.previousUrl).toBe('/api/v1/koreader/plugin/catalog/sections/top-folders?libraryId=7&offset=0&size=60');
++    });
++
++    it('rounds an offset that is not a multiple of the page size down, as the folder query pages', async () => {
++      const { service, opdsBookService } = makeService();
++
++      const res = await service.getSectionEntries(makeUser({ id: 7 }), 'top-folders', { libraryId: 7, size: 60, offset: 75 });
++
++      expect(opdsBookService.getTopFolderPage).toHaveBeenCalledWith(7, expect.objectContaining({ offset: 60 }), false, expect.anything());
++      expect(res.offset).toBe(60);
++    });
++
++    it('is empty without asking the database when no library is named', async () => {
++      const { service, opdsBookService } = makeService();
++
++      const res = await service.getSectionEntries(makeUser({ id: 7 }), 'top-folders', { size: 60, offset: 0 });
++
++      expect(opdsBookService.getTopFolderPage).not.toHaveBeenCalled();
++      expect(res).toEqual(expect.objectContaining({ items: [], total: 0, hasNext: false }));
++    });
++
++    it('passes the search text trimmed, the sort and the audio-only narrowing', async () => {
++      const { service, opdsBookService } = makeService(null, undefined, true);
++
++      await service.getSectionEntries(makeUser({ id: 7 }), 'top-folders', { libraryId: 7, q: '  che  ', sort: 'books' });
++
++      expect(opdsBookService.getTopFolderPage).toHaveBeenCalledWith(
++        7,
++        { libraryId: 7, q: 'che', limit: 60, offset: 0, sort: 'books', excludeAudioOnly: true },
++        false,
++        expect.anything(),
++      );
++    });
++
++    it('narrows the books list to one folder through the group filter', async () => {
++      const { service, opdsBookService } = makeService();
++      const user = makeUser({ id: 7 });
++
++      await service.getBooksPage(user, Object.assign(new KoreaderCatalogBooksQueryDto(), { libraryId: 7, group: ' Chew ', sort: 'series' }));
++
++      expect(opdsBookService.getBooksPage).toHaveBeenCalledWith(
++        7,
++        'series_asc',
++        1,
++        20,
++        { libraryId: 7, group: ' Chew ' },
++        false,
++        user.contentFilters,
++      );
++    });
++  });
++
+   describe('books page extras', () => {
+     it.each([
+       ['title', undefined, 'title_asc'],
+diff --git a/server/src/modules/koreader/koreader-catalog.service.ts b/server/src/modules/koreader/koreader-catalog.service.ts
+index c1faf20..d441679 100644
+--- a/server/src/modules/koreader/koreader-catalog.service.ts
++++ b/server/src/modules/koreader/koreader-catalog.service.ts
+@@ -129,6 +129,7 @@ export interface KoreaderCatalogSectionQuery {
+   size?: number;
+   sort?: KoreaderCatalogSectionSort;
+   filter?: KoreaderCatalogSectionFilter;
++  libraryId?: number;
+ }
+ 
+ const CATALOG_BASE = '/api/v1/koreader/plugin/catalog';
+@@ -444,6 +445,8 @@ export class KoreaderCatalogService {
+         return this.getAuthorsSection(user, query, await this.resolveVisibility(user));
+       case 'series':
+         return this.getSeriesSection(user, query, await this.resolveVisibility(user));
++      case 'top-folders':
++        return this.getTopFoldersSection(user, query, await this.resolveVisibility(user));
+       default:
+         throw new BadRequestException('Unknown catalog section');
+     }
+@@ -846,6 +849,7 @@ export class KoreaderCatalogService {
+       ? new Set(await this.opdsBookService.findAudioOnlyLibraryIds(accessible.map((row) => row.id)))
+       : new Set<number>();
+     const rows = accessible.filter((row) => !audioOnly.has(row.id));
++    const topFolderLibraries = await this.opdsBookService.findTopFolderLibraryIds(rows.map((row) => row.id));
+     const extras = await this.loadShelfExtras(
+       user,
+       rows.map((row) => ({ libraryId: row.id })),
+@@ -860,6 +864,7 @@ export class KoreaderCatalogService {
+           section: 'libraries' as const,
+           count: shelf ? shelf.total : await this.countBooks(user, { libraryId: row.id }, visibility),
+           booksHref: this.booksHref({ libraryId: row.id, sort: 'title' }),
++          groupsByTopFolder: topFolderLibraries.has(row.id),
+           ...(shelf ? { readingCount: shelf.readingCount, previewBooks: shelf.previewBooks } : {}),
+         };
+       }),
+@@ -1029,6 +1034,50 @@ export class KoreaderCatalogService {
+     return this.buildListSectionPage('series', entries, page, hasNext, query, { total, size, sort, buckets });
+   }
+ 
++  private async getTopFoldersSection(
++    user: RequestUser,
++    query: KoreaderCatalogSectionQuery,
++    visibility: CatalogVisibility,
++  ): Promise<KoreaderCatalogSectionResponse> {
++    const size = query.size ?? AUTHOR_SERIES_PAGE_SIZE;
++    const sort = query.sort ?? 'name';
++    const offset = Math.floor((query.offset ?? ((query.page ?? 1) - 1) * size) / size) * size;
++    const page = offset / size + 1;
++    const pageQuery = query.offset === undefined ? query : { ...query, offset };
++    const { libraryId } = query;
++    const { items, total } =
++      libraryId === undefined
++        ? { items: [], total: 0 }
++        : await this.opdsBookService.getTopFolderPage(
++            user.id,
++            { libraryId, q: query.q?.trim() || undefined, limit: size, offset, sort, ...this.narrowing(visibility) },
++            user.isSuperuser,
++            user.contentFilters,
++          );
++    const state = await this.loadPreviewState(
++      user,
++      items.flatMap((row) => row.previews.map((preview) => preview.id)),
++    );
++    const entries: KoreaderCatalogEntry[] = items.map((row) => ({
++      id: row.name,
++      title: row.name,
++      section: 'top-folders',
++      count: row.bookCount,
++      seriesCount: row.seriesCount,
++      singleSeriesId: row.singleSeriesId,
++      lastAddedAt: row.lastAddedAt,
++      booksHref: this.booksHref({ libraryId, group: row.name, sort: 'series' }),
++      previewBooks: row.previews.map((preview) => this.mapPreviewBook(preview, state)),
++    }));
++    return {
++      ...this.buildSectionPage('top-folders', entries, page, offset + items.length < total, pageQuery, size),
++      total,
++      size,
++      sort,
++      filter: null,
++    };
++  }
++
+   private seriesEntryId(seriesId: number): string {
+     return `series:${seriesId}`;
+   }
+@@ -1092,6 +1141,7 @@ export class KoreaderCatalogService {
+   // keeps producing the links it always did.
+   private sectionHref(section: KoreaderCatalogSection, page: number, query: KoreaderCatalogSectionQuery): string {
+     const search = new URLSearchParams();
++    if (query.libraryId !== undefined) search.set('libraryId', String(query.libraryId));
+     if (query.offset !== undefined) search.set('offset', String(query.offset));
+     else if (page > 1) search.set('page', String(page));
+     if (query.q?.trim()) search.set('q', query.q.trim());
+@@ -1525,6 +1575,7 @@ export class KoreaderCatalogService {
+     author?: string;
+     series?: string;
+     seriesId?: number;
++    group?: string;
+     q?: string;
+     readStatus?: 'unread' | 'reading' | 'finished';
+     format?: string;
+@@ -1540,6 +1591,7 @@ export class KoreaderCatalogService {
+       ...(query.author ? { author: query.author } : {}),
+       ...(query.seriesId !== undefined ? { seriesId: query.seriesId } : {}),
+       ...(query.series ? { series: query.series } : {}),
++      ...('group' in query && query.group ? { group: query.group } : {}),
+       ...(query.q?.trim() ? { q: query.q.trim() } : {}),
+       ...(query.readStatus ? { readStatus: query.readStatus } : {}),
+       ...(query.format?.trim() ? { format: query.format.trim().toLowerCase() } : {}),
+@@ -1635,6 +1687,7 @@ export class KoreaderCatalogService {
+       'author',
+       'seriesId',
+       'series',
++      'group',
+     ] as const;
+     for (const key of orderedKeys) {
+       const value = params[key];
+diff --git a/server/src/modules/koreader/koreader-package.service.test.ts b/server/src/modules/koreader/koreader-package.service.test.ts
+index 4f9e37b..36ffdc0 100644
+--- a/server/src/modules/koreader/koreader-package.service.test.ts
++++ b/server/src/modules/koreader/koreader-package.service.test.ts
+@@ -177,6 +177,7 @@ describe('KoreaderPackageService', () => {
+       expect(result.capabilities).toContain('catalogListsV2');
+       expect(result.capabilities).toContain('catalogPublishedSort');
+       expect(result.capabilities).toContain('catalogBooksQuery');
++      expect(result.capabilities).toContain('catalogTopFolders');
+     });
+ 
+     it('returns pluginVersion=unknown when the plugin source dir does not exist', async () => {
+diff --git a/server/src/modules/koreader/koreader-package.service.ts b/server/src/modules/koreader/koreader-package.service.ts
+index 4c32fcf..420992c 100644
+--- a/server/src/modules/koreader/koreader-package.service.ts
++++ b/server/src/modules/koreader/koreader-package.service.ts
+@@ -37,6 +37,7 @@ const SERVER_CAPABILITIES: readonly KoreaderPluginCapability[] = [
+   'sidecarState',
+   'annotationPendingBooks',
+   'catalogBooksQuery',
++  'catalogTopFolders',
+ ];
+ 
+ @Injectable()
+diff --git a/server/src/modules/opds/__tests__/opds-book.service.test.ts b/server/src/modules/opds/__tests__/opds-book.service.test.ts
+index 6e13c85..620be4b 100644
+--- a/server/src/modules/opds/__tests__/opds-book.service.test.ts
++++ b/server/src/modules/opds/__tests__/opds-book.service.test.ts
+@@ -535,6 +535,116 @@ describe('OpdsBookService', () => {
+     expect(orderText(chain)).toBe('"book_series"."name" ASC, "book_series"."id" ASC');
+   });
+ 
++  describe('top folders', () => {
++    const at = new Date('2026-04-15T00:00:00.000Z');
++    const groupRow = (name: string, overrides: Record<string, unknown> = {}) => ({
++      name,
++      seriesCount: 2,
++      bookCount: 9,
++      lastAddedAt: '2026-04-01',
++      firstBookId: 1,
++      singleSeriesId: null,
++      total: 2,
++      bookTotal: 12,
++      ...overrides,
++    });
++    const previewRow = (id: number) => ({
++      id,
++      title: `Book ${id}`,
++      folderPath: 'x',
++      coverSource: 'embedded',
++      seriesIndex: null,
++      addedAt: at,
++      updatedAt: at,
++    });
++
++    it('lists the libraries among those given that group by top folder', async () => {
++      const { service, db } = makeService([[{ id: 7 }]]);
++
++      await expect(service.findTopFolderLibraryIds([1, 7])).resolves.toEqual(new Set([7]));
++      expect(renderSql(selectChains(db)[0]!.where!.mock.calls[0]![0]).sql).toContain("->> 'groupByTopFolder' = 'true'");
++      await expect(service.findTopFolderLibraryIds([])).resolves.toEqual(new Set());
++      expect(db.select).toHaveBeenCalledTimes(1);
++    });
++
++    it('is empty for a library the reader cannot open, without touching the database', async () => {
++      const { service, db } = makeService();
++      vi.spyOn(service, 'getAccessibleLibraryIds').mockResolvedValueOnce([1, 2]);
++
++      await expect(service.getTopFolderPage(7, { libraryId: 9, limit: 60, offset: 0, sort: 'name' })).resolves.toEqual({ items: [], total: 0 });
++      expect(db.select).not.toHaveBeenCalled();
++    });
++
++    it('returns folders with their first three covers in cover order', async () => {
++      const { service } = makeService(
++        [
++          [groupRow('Chew'), groupRow('Saga', { singleSeriesId: 5, seriesCount: 1 })],
++          [previewRow(3), previewRow(1), previewRow(2)],
++        ],
++        {},
++        [
++          [
++            { name: 'Chew', bookId: 3 },
++            { name: 'Chew', bookId: 1 },
++            { name: 'Chew', bookId: 2 },
++            { name: 'Chew', bookId: 4 },
++          ],
++        ],
++      );
++      vi.spyOn(service, 'getAccessibleLibraryIds').mockResolvedValueOnce([7]);
++
++      const result = await service.getTopFolderPage(7, { libraryId: 7, limit: 60, offset: 0, sort: 'name' });
++
++      expect(result.total).toBe(2);
++      expect(result.items.map((item) => item.name)).toEqual(['Chew', 'Saga']);
++      expect(result.items[0]!.previews.map((preview) => preview.id)).toEqual([3, 1, 2]);
++      expect(result.items[0]!.previews[0]).toEqual(expect.objectContaining({ hasCover: true, title: 'Book 3' }));
++      expect(result.items[1]).toEqual(expect.objectContaining({ singleSeriesId: 5, seriesCount: 1, previews: [] }));
++    });
++
++    it('pages by whole pages, orders by the asked sort and counts only present books', async () => {
++      const { service, db } = makeService([[]]);
++      vi.spyOn(service, 'getAccessibleLibraryIds').mockResolvedValueOnce([7]);
++
++      await service.getTopFolderPage(7, { libraryId: 7, limit: 60, offset: 120, sort: 'books', q: 'che' });
++
++      const page = selectChains(db)[0]!;
++      expect(page.limit).toHaveBeenCalledWith(60);
++      expect(page.offset).toHaveBeenCalledWith(120);
++      expect(orderText(page)).toContain('desc');
++      const where = renderSql(page.where!.mock.calls[0]![0]);
++      expect(where.sql).toContain('"books"."status" = $');
++      expect(where.params).toEqual(expect.arrayContaining([7, 'present']));
++    });
++
++    it('leaves content filters off a superuser and applies the audio-only narrowing', async () => {
++      const { service, db } = makeService([[], []]);
++      vi.spyOn(service, 'getAccessibleLibraryIds').mockResolvedValue([7]);
++
++      await service.getTopFolderPage(7, { libraryId: 7, limit: 60, offset: 0, sort: 'name' }, true, EMPTY_CONTENT_FILTER_RULES);
++      await service.getTopFolderPage(7, { libraryId: 7, limit: 60, offset: 0, sort: 'name', excludeAudioOnly: true });
++
++      const [plain, narrowed] = selectChains(db);
++      expect(renderSql(plain!.where!.mock.calls[0]![0]).sql).not.toContain('audio_only_content_file');
++      expect(renderSql(narrowed!.where!.mock.calls[0]![0]).sql).toContain('audio_only_content_file');
++    });
++
++    it('narrows a books page to one folder, and only when a group is asked for', async () => {
++      const { service } = makeService();
++      vi.spyOn(service, 'getAccessibleLibraryIds').mockResolvedValue([7]);
++      const paginatedSpy = vi.spyOn(testable(service), 'paginatedBookQuery').mockResolvedValue({ entries: [], total: 0 });
++
++      await service.getBooksPage(7, 'series_asc', 1, 20, { libraryId: 7, group: 'Chew' });
++      await service.getBooksPage(7, 'series_asc', 1, 20, { libraryId: 7 });
++
++      const withGroup = renderSql(paginatedSpy.mock.calls[0]![0] as SQL);
++      const without = renderSql(paginatedSpy.mock.calls[1]![0] as SQL);
++      expect(withGroup.sql).toContain("->> 'groupByTopFolder' = 'true'");
++      expect(withGroup.params).toContain('Chew');
++      expect(without.sql).not.toContain('groupByTopFolder');
++    });
++  });
++
+   describe('catalog list pages', () => {
+     const at = new Date('2026-04-15T00:00:00.000Z');
+ 
+diff --git a/server/src/modules/opds/opds-book.service.ts b/server/src/modules/opds/opds-book.service.ts
+index aa627b0..dbcbe66 100644
+--- a/server/src/modules/opds/opds-book.service.ts
++++ b/server/src/modules/opds/opds-book.service.ts
+@@ -27,6 +27,8 @@ import { rankFileRowsByBook, rankFilesByFormatPriority } from '../../common/util
+ import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
+ import { excludeAudioOnlyBooks } from '../../common/utils/audio-only-book-sql.utils';
+ import { seriesIndexOrderBy } from '../../common/utils/series-index-sql.utils';
++import { inTopFolderWhenGroupedSql, topFolderLibrarySql } from '../../common/utils/top-folder-sql.utils';
++import { findTopFolderGroupPage } from '../series/top-folder-groups.query';
+ import { OpdsCollectionRepository } from './opds-collection.repository';
+ 
+ type Db = NodePgDatabase<typeof schema>;
+@@ -38,6 +40,8 @@ type OpdsBookFilters = {
+   author?: string;
+   series?: string;
+   seriesId?: number;
++  // A top folder name; narrows only a library that groups by top folder.
++  group?: string;
+   q?: string;
+   readStatus?: 'unread' | 'reading' | 'finished';
+   format?: string;
+@@ -176,6 +180,15 @@ export interface OpdsSeriesPageRow {
+   previews: OpdsPreviewBookRow[];
+ }
+ 
++export interface OpdsTopFolderRow {
++  name: string;
++  bookCount: number;
++  seriesCount: number;
++  singleSeriesId: number | null;
++  lastAddedAt: string | null;
++  previews: OpdsPreviewBookRow[];
++}
++
+ export interface OpdsCatalogListPage<T> {
+   items: T[];
+   hasNext: boolean;
+@@ -335,6 +348,75 @@ export class OpdsBookService {
+       .orderBy(libraries.name);
+   }
+ 
++  /** The accessible libraries among `libraryIds` that list their top level as one tile per top folder. */
++  async findTopFolderLibraryIds(libraryIds: number[]): Promise<Set<number>> {
++    if (libraryIds.length === 0) return new Set();
++    const rows = await this.db
++      .select({ id: libraries.id })
++      .from(libraries)
++      .where(and(inArray(libraries.id, libraryIds), topFolderLibrarySql()));
++    return new Set(rows.map((row) => row.id));
++  }
++
++  /**
++   * One page of a library's top folders. `offset` is rounded down to a multiple of `limit`, which is
++   * how the shared folder query pages. A library the reader cannot open, or one that does not group
++   * by top folder, yields an empty page rather than an error.
++   */
++  async getTopFolderPage(
++    userId: number,
++    params: { libraryId: number; q?: string; limit: number; offset: number; sort: CatalogListSort; excludeAudioOnly?: boolean },
++    isSuperuser = false,
++    contentFilters?: ContentFilterRules,
++  ): Promise<{ items: OpdsTopFolderRow[]; total: number }> {
++    const accessibleIds = await this.getAccessibleLibraryIds(userId, isSuperuser);
++    if (!accessibleIds.includes(params.libraryId)) return { items: [], total: 0 };
++
++    const result = await findTopFolderGroupPage(this.db, {
++      libraryIds: [params.libraryId],
++      page: Math.floor(params.offset / params.limit),
++      size: params.limit,
++      sort: params.sort === 'books' ? 'bookCount' : 'name',
++      order: params.sort === 'name' ? 'asc' : 'desc',
++      presentOnly: true,
++      ...(params.q ? { q: params.q } : {}),
++      ...(!isSuperuser && contentFilters ? { contentFilters } : {}),
++      ...(params.excludeAudioOnly ? { excludeAudioOnly: true } : {}),
++    });
++
++    const coverIdsByName = new Map(result.items.map((item) => [item.group.name, item.group.coverBookIds.slice(0, CATALOG_PREVIEW_LIMIT)]));
++    const previewById = await this.findPreviewRows([...coverIdsByName.values()].flat());
++    return {
++      total: result.total,
++      items: result.items.map(({ group }) => ({
++        name: group.name,
++        bookCount: group.bookCount,
++        seriesCount: group.seriesCount,
++        singleSeriesId: group.singleSeriesId,
++        lastAddedAt: group.lastAddedAt,
++        previews: (coverIdsByName.get(group.name) ?? []).flatMap((id) => previewById.get(id) ?? []),
++      })),
++    };
++  }
++
++  private async findPreviewRows(bookIds: number[]): Promise<Map<number, OpdsPreviewBookRow>> {
++    if (bookIds.length === 0) return new Map();
++    const rows = await this.db
++      .select({
++        id: books.id,
++        title: bookMetadata.title,
++        folderPath: books.folderPath,
++        coverSource: bookMetadata.coverSource,
++        seriesIndex: bookMetadata.seriesIndex,
++        addedAt: books.addedAt,
++        updatedAt: books.updatedAt,
++      })
++      .from(books)
++      .leftJoin(bookMetadata, eq(bookMetadata.bookId, books.id))
++      .where(inArray(books.id, bookIds));
++    return new Map(rows.map((row) => [row.id, mapPreviewRow(row)]));
++  }
++
+   async getBooksPage(
+     userId: number,
+     sortOrder: OpdsSortOrder,
+@@ -389,6 +471,8 @@ export class OpdsBookService {
+ 
+     if (filters?.libraryId) clauses.push(eq(books.libraryId, filters.libraryId));
+ 
++    if (filters?.group) clauses.push(inTopFolderWhenGroupedSql(filters.group));
++
+     if (filters?.ids) clauses.push(inArray(books.id, filters.ids));
+ 
+     if (filters?.excludeIds?.length) clauses.push(this.excludeBookIdsClause(filters.excludeIds));
+diff --git a/server/src/modules/series/top-folder-groups.query.test.ts b/server/src/modules/series/top-folder-groups.query.test.ts
+index f179f8b..98b207e 100644
+--- a/server/src/modules/series/top-folder-groups.query.test.ts
++++ b/server/src/modules/series/top-folder-groups.query.test.ts
+@@ -80,6 +80,22 @@ describe('findTopFolderGroupPage', () => {
+     expect(query.sql).not.toContain(' ILIKE ');
+   });
+ 
++  it('keeps the web query as it was unless asked to count only present books or hide audio-only ones', async () => {
++    const plain = makeChain([]);
++    const narrowed = makeChain([]);
++    db.select.mockReturnValueOnce(plain).mockReturnValueOnce(narrowed);
++
++    await findTopFolderGroupPage(db as never, PARAMS);
++    await findTopFolderGroupPage(db as never, { ...PARAMS, presentOnly: true, excludeAudioOnly: true });
++
++    const render = (chain: Record<string, unknown>) => compile((chain.where as ReturnType<typeof vi.fn>).mock.calls[0]![0]);
++    expect(render(plain).sql).not.toContain('"books"."status"');
++    expect(render(plain).sql).not.toContain('audio_only_content_file');
++    expect(render(narrowed).sql).toContain('"books"."status"');
++    expect(render(narrowed).params).toContain('present');
++    expect(render(narrowed).sql).toContain('audio_only_content_file');
++  });
++
+   it('pages by folder', async () => {
+     const chain = makeChain([]);
+     db.select.mockReturnValue(chain);
+diff --git a/server/src/modules/series/top-folder-groups.query.ts b/server/src/modules/series/top-folder-groups.query.ts
+index 66e89b1..a23f3d4 100644
+--- a/server/src/modules/series/top-folder-groups.query.ts
++++ b/server/src/modules/series/top-folder-groups.query.ts
+@@ -3,6 +3,7 @@ import { NodePgDatabase } from 'drizzle-orm/node-postgres';
+ 
+ import type { ContentFilterRules, SeriesGroupSummary } from '@bookorbit/types';
+ import { accentInsensitiveIlike, buildSearchPattern } from '../../common/utils/accent-insensitive-search.utils';
++import { excludeAudioOnlyBooks } from '../../common/utils/audio-only-book-sql.utils';
+ import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
+ import { seriesIndexOrderBy } from '../../common/utils/series-index-sql.utils';
+ import {
+@@ -36,6 +37,10 @@ export type TopFolderGroupPageParams = {
+   order: 'asc' | 'desc';
+   libraryIds: number[];
+   contentFilters?: ContentFilterRules;
++  /** For a caller whose book lists hide books that are not present, so counts and covers agree with them. */
++  presentOnly?: boolean;
++  /** For a reader who hides books made only of audio files. */
++  excludeAudioOnly?: boolean;
+ };
+ 
+ /**
+@@ -51,6 +56,8 @@ export async function findTopFolderGroupPage(
+ ): Promise<{ items: TopFolderGroupItem[]; total: number; bookTotal: number }> {
+   const groupName = topFolderNameSql();
+   const filterClauses = params.contentFilters ? buildContentFilterClauses(params.contentFilters, db) : [];
++  if (params.presentOnly) filterClauses.push(eq(books.status, 'present'));
++  if (params.excludeAudioOnly) filterClauses.push(excludeAudioOnlyBooks());
+   const conditions: SQL[] = [inArray(books.libraryId, params.libraryIds), topFolderLibrarySql(), hasTopFolderSql(), ...filterClauses];
+   if (params.q) conditions.push(accentInsensitiveIlike(groupName, buildSearchPattern(params.q)));
+ 

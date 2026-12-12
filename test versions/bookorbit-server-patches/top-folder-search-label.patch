@@ -1,0 +1,684 @@
+diff --git a/client/src/features/book/components/BookFolderLabel.vue b/client/src/features/book/components/BookFolderLabel.vue
+new file mode 100644
+index 0000000..0999e8d
+--- /dev/null
++++ b/client/src/features/book/components/BookFolderLabel.vue
+@@ -0,0 +1,18 @@
++<script setup lang="ts">
++import { computed } from 'vue'
++import { useI18n } from 'vue-i18n'
++import { Folder } from '@lucide/vue'
++
++const props = defineProps<{ name: string }>()
++
++const { t } = useI18n()
++const description = computed(() => t('book.card.topFolder', { name: props.name }))
++</script>
++
++<template>
++  <span class="flex min-w-0 items-center gap-1 text-[0.675rem]/4 text-muted-foreground" :title="description" data-testid="book-folder-label">
++    <Folder class="size-3 shrink-0" aria-hidden="true" />
++    <span class="sr-only">{{ description }}</span>
++    <span class="truncate" aria-hidden="true">{{ name }}</span>
++  </span>
++</template>
+diff --git a/client/src/features/book/components/BookListRow.vue b/client/src/features/book/components/BookListRow.vue
+index e060396..0911fb3 100644
+--- a/client/src/features/book/components/BookListRow.vue
++++ b/client/src/features/book/components/BookListRow.vue
+@@ -3,6 +3,7 @@ import type { BookCard, BookFileRef } from '@bookorbit/types'
+ import { getBookMediaProfile, getPrimaryBookFile, READER_OPENABLE_FORMATS } from '@bookorbit/types'
+ import BookCoverArtwork from './BookCoverArtwork.vue'
+ import BookCoverSurface from './BookCoverSurface.vue'
++import BookFolderLabel from './BookFolderLabel.vue'
+ import { computed, inject, ref, watch } from 'vue'
+ import { useI18n } from 'vue-i18n'
+ import { useRouter, type RouteLocationRaw } from 'vue-router'
+@@ -444,6 +445,7 @@ function handleRowAuxClick(event: MouseEvent) {
+         {{ authorLine }}
+       </button>
+       <span v-if="seriesLine" class="text-xs text-muted-foreground truncate italic">{{ seriesLine }}</span>
++      <BookFolderLabel v-if="book.topFolderName" :name="book.topFolderName" />
+       <span v-if="metaLine" class="text-xs text-muted-foreground truncate">{{ metaLine }}</span>
+       <div v-if="visibleTags.length > 0" class="flex items-center gap-1 flex-wrap">
+         <span v-for="tag in visibleTags" :key="tag" class="text-[11px] px-1.5 py-0 rounded-full bg-muted text-muted-foreground leading-5">{{
+diff --git a/client/src/features/book/components/VirtualBookGrid.topFolderName.spec.ts b/client/src/features/book/components/VirtualBookGrid.topFolderName.spec.ts
+new file mode 100644
+index 0000000..81101ec
+--- /dev/null
++++ b/client/src/features/book/components/VirtualBookGrid.topFolderName.spec.ts
+@@ -0,0 +1,65 @@
++import { afterEach, describe, expect, it } from 'vitest'
++import { ref } from 'vue'
++import { mount } from '@vue/test-utils'
++import type { BookCard } from '@bookorbit/types'
++import VirtualBookGrid from './VirtualBookGrid.vue'
++import { COVER_ASPECT_RATIO_KEY } from '../lib/cover-aspect-ratio'
++import { useDisplaySettings } from '@/composables/useDisplaySettings'
++
++const inFolder = { id: 1, libraryId: 3, title: 'Volume 1', topFolderName: 'Berserk' } as unknown as BookCard
++const atRoot = { id: 2, libraryId: 3, title: 'Volume 1' } as unknown as BookCard
++
++const RecycleScrollerStub = {
++  props: ['items'],
++  template: '<div><template v-for="item in items" :key="item.id"><slot :item="item" /></template></div>',
++}
++
++function mountGrid(books: BookCard[]) {
++  return mount(VirtualBookGrid, {
++    props: { books, coverSize: 140, gridGap: 20 },
++    global: {
++      stubs: { RecycleScroller: RecycleScrollerStub, BookCoverCard: true },
++      provide: { [COVER_ASPECT_RATIO_KEY as symbol]: ref('2/3') },
++    },
++  })
++}
++
++function labelHeight(wrapper: ReturnType<typeof mountGrid>) {
++  return (wrapper.element.firstElementChild as HTMLElement).style.getPropertyValue('--book-grid-label-height')
++}
++
++describe('VirtualBookGrid top folder names', () => {
++  const { cardInfoMode } = useDisplaySettings()
++  const initialMode = cardInfoMode.value
++
++  afterEach(() => {
++    cardInfoMode.value = initialMode
++  })
++
++  it('names the folder under the cards that have one and keeps the others level', () => {
++    cardInfoMode.value = 'hover-overlay'
++    const wrapper = mountGrid([inFolder, atRoot])
++
++    const labels = wrapper.findAll('[data-testid="book-folder-label"]')
++    expect(labels).toHaveLength(1)
++    expect(labels[0]!.text()).toContain('Berserk')
++    expect(wrapper.findAll('.book-grid-cell .h-4')).toHaveLength(2)
++    expect(labelHeight(wrapper)).toBe('16px')
++  })
++
++  it('adds the folder line to the labels below the cover', () => {
++    cardInfoMode.value = 'below-cover'
++    const without = Number.parseFloat(labelHeight(mountGrid([atRoot])))
++
++    expect(Number.parseFloat(labelHeight(mountGrid([inFolder])))).toBe(without + 16)
++  })
++
++  it('reserves no room when no card has a folder name', () => {
++    cardInfoMode.value = 'hover-overlay'
++    const wrapper = mountGrid([atRoot])
++
++    expect(wrapper.find('[data-testid="book-folder-label"]').exists()).toBe(false)
++    expect(wrapper.find('.book-grid-cell .h-4').exists()).toBe(false)
++    expect(labelHeight(wrapper)).toBe('0px')
++  })
++})
+diff --git a/client/src/features/book/components/VirtualBookGrid.vue b/client/src/features/book/components/VirtualBookGrid.vue
+index 798c305..14e5d38 100644
+--- a/client/src/features/book/components/VirtualBookGrid.vue
++++ b/client/src/features/book/components/VirtualBookGrid.vue
+@@ -5,6 +5,7 @@ import { useElementSize, useWindowSize, watchDebounced } from '@vueuse/core'
+ import { RecycleScroller } from 'vue-virtual-scroller'
+ import type { BookCard, ConcreteBookMediaKind, CoverAspectRatio, JumpBucketKind, SeriesGroupSummary } from '@bookorbit/types'
+ import BookCoverCard from './BookCoverCard.vue'
++import BookFolderLabel from './BookFolderLabel.vue'
+ import BookCoverSkeleton from './BookCoverSkeleton.vue'
+ import CollapsedSeriesCard from './CollapsedSeriesCard.vue'
+ import TopFolderCard from './TopFolderCard.vue'
+@@ -78,6 +79,8 @@ const emit = defineEmits<{
+   'first-visible-index': [index: number]
+ }>()
+ 
++const FOLDER_LINE_HEIGHT = 16
++
+ const containerRef = ref<HTMLElement | null>(null)
+ const scrollerRef = ref<{ scrollToItem: (index: number, options?: { align?: 'start' | 'center' | 'end' | 'auto' }) => void } | null>(null)
+ const { width: containerWidth } = useElementSize(containerRef)
+@@ -151,14 +154,16 @@ const aspectMultiplier = computed(() => (coverAspectRatio.value === '1/1' ? 1 :
+ const cardWidth = computed(() => Math.max(1, itemSecondarySize.value - gapPx.value))
+ const fontScale = computed(() => normalizeTopFolderFontScale(props.topFolderFontScale))
+ const cardHeight = computed(() =>
+-  props.folderRows
+-    ? topFolderRowHeight(cardWidth.value, fontScale.value)
+-    : Math.max(1, Math.round(cardWidth.value * aspectMultiplier.value)),
++  props.folderRows ? topFolderRowHeight(cardWidth.value, fontScale.value) : Math.max(1, Math.round(cardWidth.value * aspectMultiplier.value)),
+ )
+ 
+ const { gridCardSecondaryLabel, cardInfoMode, topFolderDisplayMode } = useDisplaySettings()
+ const topFolderTileMode = computed(() => (topFolderDisplayMode.value === 'fan' ? null : topFolderDisplayMode.value))
+-const labelAreaHeight = computed(() => {
++/** Search results name their top folder under the card; every cell keeps the room, so covers stay level. */
++const folderLineHeight = computed(() =>
++  !props.folderRows && props.books.some((slot) => !isBookPlaceholder(slot) && slot.topFolderName) ? FOLDER_LINE_HEIGHT : 0,
++)
++const cardLabelHeight = computed(() => {
+   if (props.folderRows) return 0
+   if (cardInfoMode.value !== 'below-cover') return 0
+   const hasSecondary = gridCardSecondaryLabel.value !== 'hidden'
+@@ -167,6 +172,7 @@ const labelAreaHeight = computed(() => {
+   if (scale === 1) return hasSecondary ? 40 : 24
+   return Math.round(hasSecondary ? 6 + 34 * scale : 4 + 20 * scale)
+ })
++const labelAreaHeight = computed(() => cardLabelHeight.value + folderLineHeight.value)
+ const showLabel = computed(() => !props.folderRows && cardInfoMode.value === 'below-cover')
+ 
+ const itemSize = computed(() => cardHeight.value + labelAreaHeight.value + gapPx.value)
+@@ -582,39 +588,44 @@ defineExpose({ scrollToIndex, getScrollAnchor, scrollToAnchor })
+     >
+       <template #default="{ item }">
+         <div class="book-grid-cell" :class="{ 'book-grid-cell--new': props.newBookIds.has(item.id) }">
+-          <BookCoverSkeleton v-if="isBookPlaceholder(item)" :cover-aspect-ratio="coverAspectRatio" />
+-          <!-- Stack and mosaic folders are drawn like a series tile; the fan card has its own height, which `folderRows` matches. -->
+-          <TopFolderTile
+-            v-else-if="asBook(item).topFolder && topFolderTileMode"
+-            :book="asBook(item)"
+-            :mode="topFolderTileMode"
+-            :cover-aspect-ratio="coverAspectRatio"
+-            :show-label="showLabel"
+-            :selection-mode="selectionMode"
+-            @open="handleOpenFolder"
+-          />
+-          <TopFolderCard v-else-if="asBook(item).topFolder" :book="asBook(item)" :selection-mode="selectionMode" @open="handleOpenFolder" />
+-          <!-- Every tile takes the grid's shape; art of the other shape follows the cover display setting. -->
+-          <CollapsedSeriesCard
+-            v-else-if="asBook(item).collapsedSeries"
+-            :book="asBook(item)"
+-            :cover-aspect-ratio="coverAspectRatio"
+-            :show-label="showLabel"
+-            :selection-mode="selectionMode"
+-          />
+-          <BookCoverCard
+-            v-else
+-            :book="asBook(item)"
+-            :cover-aspect-ratio="coverAspectRatio"
+-            :show-label="showLabel"
+-            :selection-mode="selectionMode"
+-            :selected="isSelected?.(item.id) ?? false"
+-            :allow-move-to-library="allowMoveToLibrary"
+-            :media-kind="mediaKind"
+-            @action="emit('action', asBook(item), $event)"
+-            @select="emit('select', item.id, $event)"
+-            @update:book="emit('update:book', $event)"
+-          />
++          <div class="min-w-0">
++            <BookCoverSkeleton v-if="isBookPlaceholder(item)" :cover-aspect-ratio="coverAspectRatio" />
++            <!-- Stack and mosaic folders are drawn like a series tile; the fan card has its own height, which `folderRows` matches. -->
++            <TopFolderTile
++              v-else-if="asBook(item).topFolder && topFolderTileMode"
++              :book="asBook(item)"
++              :mode="topFolderTileMode"
++              :cover-aspect-ratio="coverAspectRatio"
++              :show-label="showLabel"
++              :selection-mode="selectionMode"
++              @open="handleOpenFolder"
++            />
++            <TopFolderCard v-else-if="asBook(item).topFolder" :book="asBook(item)" :selection-mode="selectionMode" @open="handleOpenFolder" />
++            <!-- Every tile takes the grid's shape; art of the other shape follows the cover display setting. -->
++            <CollapsedSeriesCard
++              v-else-if="asBook(item).collapsedSeries"
++              :book="asBook(item)"
++              :cover-aspect-ratio="coverAspectRatio"
++              :show-label="showLabel"
++              :selection-mode="selectionMode"
++            />
++            <BookCoverCard
++              v-else
++              :book="asBook(item)"
++              :cover-aspect-ratio="coverAspectRatio"
++              :show-label="showLabel"
++              :selection-mode="selectionMode"
++              :selected="isSelected?.(item.id) ?? false"
++              :allow-move-to-library="allowMoveToLibrary"
++              :media-kind="mediaKind"
++              @action="emit('action', asBook(item), $event)"
++              @select="emit('select', item.id, $event)"
++              @update:book="emit('update:book', $event)"
++            />
++            <div v-if="folderLineHeight" class="h-4">
++              <BookFolderLabel v-if="!isBookPlaceholder(item) && asBook(item).topFolderName" :name="asBook(item).topFolderName!" />
++            </div>
++          </div>
+         </div>
+       </template>
+     </RecycleScroller>
+diff --git a/client/src/features/book/components/__tests__/BookListRow.spec.ts b/client/src/features/book/components/__tests__/BookListRow.spec.ts
+index e077546..48f58f9 100644
+--- a/client/src/features/book/components/__tests__/BookListRow.spec.ts
++++ b/client/src/features/book/components/__tests__/BookListRow.spec.ts
+@@ -429,3 +429,17 @@ describe('BookListRow - opening in a new tab', () => {
+     expect(wrapper.find('a').exists()).toBe(false)
+   })
+ })
++
++describe('BookListRow top folder', () => {
++  it('names the folder of a search result', () => {
++    const wrapper = mount(BookListRow, { props: { book: { ...missingBook, topFolderName: 'Berserk' } }, global: globalStubs })
++
++    expect(wrapper.get('[data-testid="book-folder-label"]').attributes('title')).toBe('Folder: Berserk')
++  })
++
++  it('shows nothing for a book without a folder name', () => {
++    const wrapper = mount(BookListRow, { props: { book: missingBook }, global: globalStubs })
++
++    expect(wrapper.find('[data-testid="book-folder-label"]').exists()).toBe(false)
++  })
++})
+diff --git a/client/src/features/book/components/table/BookTableCellDispatcher.vue b/client/src/features/book/components/table/BookTableCellDispatcher.vue
+index b9a3bde..8f14f02 100644
+--- a/client/src/features/book/components/table/BookTableCellDispatcher.vue
++++ b/client/src/features/book/components/table/BookTableCellDispatcher.vue
+@@ -17,6 +17,7 @@ import BookTableProgressCell from './BookTableProgressCell.vue'
+ import BookTableMetadataScoreCell from './BookTableMetadataScoreCell.vue'
+ import BookTableLockableCell from './BookTableLockableCell.vue'
+ import BookTableBooleanCell from './BookTableBooleanCell.vue'
++import BookFolderLabel from '../BookFolderLabel.vue'
+ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+ import type { CellType } from '@/features/book/composables/tableColumnSchema'
+ 
+@@ -151,6 +152,7 @@ const isComic = computed(() => primaryFile.value?.format != null && isComicForma
+       @cancel="emit('cancel')"
+       @navigate="emit('navigate', $event)"
+     />
++    <BookFolderLabel v-if="colId === 'title' && book.topFolderName" :name="book.topFolderName" class="px-1" />
+   </BookTableLockableCell>
+ 
+   <BookTableMetadataScoreCell v-else-if="colId === 'metadataScore'" :value="asNumber(value)" />
+diff --git a/client/src/features/book/components/table/__tests__/BookTableCellDispatcher.spec.ts b/client/src/features/book/components/table/__tests__/BookTableCellDispatcher.spec.ts
+index 12b53ec..8f8e187 100644
+--- a/client/src/features/book/components/table/__tests__/BookTableCellDispatcher.spec.ts
++++ b/client/src/features/book/components/table/__tests__/BookTableCellDispatcher.spec.ts
+@@ -142,3 +142,25 @@ describe('BookTableCellDispatcher lock row', () => {
+     expect(wrapper.emitted('lockAll')).toBeFalsy()
+   })
+ })
++
++describe('BookTableCellDispatcher top folder', () => {
++  const titleCell = { colId: 'title' as ColumnId, cellType: 'text' as CellType, value: 'Book One' }
++
++  it('names the folder under the title of a search result', () => {
++    const wrapper = mountDispatcher({ ...titleCell, book: makeBook({ topFolderName: 'Berserk' }) })
++
++    const label = wrapper.get('[data-testid="book-folder-label"]')
++    expect(label.attributes('title')).toBe('Folder: Berserk')
++    expect(label.text()).toContain('Berserk')
++  })
++
++  it('shows nothing for a book without a folder name', () => {
++    expect(mountDispatcher(titleCell).find('[data-testid="book-folder-label"]').exists()).toBe(false)
++  })
++
++  it('keeps the folder name out of the other text columns', () => {
++    const wrapper = mountDispatcher({ ...titleCell, colId: 'publisher' as ColumnId, book: makeBook({ topFolderName: 'Berserk' }) })
++
++    expect(wrapper.find('[data-testid="book-folder-label"]').exists()).toBe(false)
++  })
++})
+diff --git a/client/src/features/command-palette/components/CommandPalette.vue b/client/src/features/command-palette/components/CommandPalette.vue
+index f4f9e68..7cf3a75 100644
+--- a/client/src/features/command-palette/components/CommandPalette.vue
++++ b/client/src/features/command-palette/components/CommandPalette.vue
+@@ -10,6 +10,7 @@ import { displayTitle } from '@/features/book-dock/lib/file-display'
+ import AppIcon from '@/components/AppIcon.vue'
+ import AuthorPortrait from '@/features/author/components/AuthorPortrait.vue'
+ import BookCoverImage from '@/features/book/components/BookCoverImage.vue'
++import BookFolderLabel from '@/features/book/components/BookFolderLabel.vue'
+ import BookFormatChip from '@/features/book/components/BookFormatChip.vue'
+ import { cardEditionCount } from '@/features/book/lib/book-editions'
+ import { bookFormatEntries } from '@/features/book/lib/book-formats'
+@@ -225,6 +226,11 @@ function seriesLabel(item: PaletteItem) {
+     : item.book.seriesName
+ }
+ 
++function topFolderName(item: PaletteItem) {
++  if (item.kind !== 'book') return ''
++  return item.book.topFolderName ?? ''
++}
++
+ /** A result that stands for several editions says so; its format chips show only the edition it opens. */
+ function editionCountLabel(item: PaletteItem) {
+   if (item.kind !== 'book') return ''
+@@ -391,6 +397,7 @@ const highlightClass = 'rounded-[2px] bg-(--shell-accent-tint) font-semibold tex
+                     </template>
+                     <template v-if="editionCountLabel(item)"> · {{ editionCountLabel(item) }}</template>
+                   </span>
++                  <BookFolderLabel v-if="topFolderName(item)" :name="topFolderName(item)" class="mt-0.5" />
+                 </span>
+                 <span v-if="item.kind === 'reading'" class="flex shrink-0 items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                   <span class="h-1 w-14 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+diff --git a/client/src/features/command-palette/components/__tests__/CommandPalette.topFolderName.spec.ts b/client/src/features/command-palette/components/__tests__/CommandPalette.topFolderName.spec.ts
+new file mode 100644
+index 0000000..9b6b8bb
+--- /dev/null
++++ b/client/src/features/command-palette/components/__tests__/CommandPalette.topFolderName.spec.ts
+@@ -0,0 +1,97 @@
++import { describe, expect, it, vi } from 'vitest'
++import { defineComponent, ref } from 'vue'
++import { mount } from '@vue/test-utils'
++import type { BookCard } from '@bookorbit/types'
++import type { PaletteItem } from '../../composables/useCommandPaletteResults'
++import CommandPalette from '../CommandPalette.vue'
++
++const mocks = vi.hoisted(() => ({ items: null as unknown as import('vue').Ref<PaletteItem[]> }))
++
++vi.mock('vue-i18n', () => ({
++  useI18n: () => ({ t: (key: string, params?: { name?: string }) => (params?.name ? `${key}:${params.name}` : key) }),
++}))
++
++vi.mock('vue-router', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('vue-router')>()),
++  useRouter: () => ({ push: vi.fn() }),
++}))
++
++vi.mock('@/composables/useOpenInNewTab', () => ({
++  useOpenInNewTab: () => ({ openInNewTab: vi.fn(), openInNewTabIfRequested: vi.fn() }),
++}))
++
++vi.mock('../../composables/useCommandPalette', async () => {
++  const { ref: vueRef } = await import('vue')
++  return { useCommandPalette: () => ({ isOpen: vueRef(true), closePalette: vi.fn() }) }
++})
++
++vi.mock('../../composables/useCommandPaletteResults', async () => {
++  const { ref: vueRef, computed } = await import('vue')
++  mocks.items = vueRef<PaletteItem[]>([])
++  return {
++    useCommandPaletteResults: () => ({
++      sections: computed(() => [{ id: 'books', label: 'Books', items: mocks.items.value }]),
++      tabs: computed(() => []),
++      isSearching: vueRef(true),
++      loading: vueRef(false),
++      settled: vueRef(true),
++      canSearchDock: vueRef(false),
++      searchingDock: vueRef(false),
++      dockFailed: vueRef(false),
++      dockPage: vueRef(1),
++      dockPageCount: vueRef(1),
++      hasMoreBooks: vueRef(false),
++      loadingMoreBooks: vueRef(false),
++      loadMoreBooks: vi.fn(),
++      clear: vi.fn(),
++    }),
++  }
++})
++
++const passthrough = defineComponent({ template: '<div><slot /></div>' })
++
++function card(overrides: Partial<BookCard> = {}): BookCard {
++  return { id: 1, title: 'Dune', authors: ['Frank Herbert'], files: [], ...overrides } as unknown as BookCard
++}
++
++function mountPalette(books: BookCard[]) {
++  mocks.items = ref(books.map((book) => ({ kind: 'book' as const, key: `book:${book.id}`, book })))
++  return mount(CommandPalette, {
++    global: {
++      stubs: {
++        DialogRoot: passthrough,
++        DialogPortal: passthrough,
++        DialogOverlay: passthrough,
++        DialogContent: passthrough,
++        DialogTitle: passthrough,
++        DialogDescription: passthrough,
++        BookCoverImage: true,
++        BookFormatChip: true,
++        BookDockStatusBadge: true,
++        BookUploadModal: true,
++        PaginationNav: true,
++        AppIcon: true,
++        AuthorPortrait: true,
++      },
++    },
++  })
++}
++
++describe('CommandPalette top folder label', () => {
++  it('shows the top folder name on a book row that has one', () => {
++    const wrapper = mountPalette([card({ topFolderName: 'Science Fiction' })])
++    const label = wrapper.find('[data-testid="book-folder-label"]')
++    expect(label.exists()).toBe(true)
++    expect(label.text()).toContain('Science Fiction')
++  })
++
++  it('shows no label when the book has no top folder name', () => {
++    const wrapper = mountPalette([card()])
++    expect(wrapper.find('[data-testid="book-folder-label"]').exists()).toBe(false)
++  })
++
++  it('labels only the rows that carry a folder', () => {
++    const wrapper = mountPalette([card({ id: 1, topFolderName: 'Fantasy' }), card({ id: 2, title: 'Emma' })])
++    expect(wrapper.findAll('[data-testid="book-folder-label"]')).toHaveLength(1)
++  })
++})
+diff --git a/client/src/locales/en.json b/client/src/locales/en.json
+index e1dae7c..c1faff1 100644
+--- a/client/src/locales/en.json
++++ b/client/src/locales/en.json
+@@ -7324,6 +7324,7 @@
+       "missing": "Missing",
+       "selectBook": "Select {title}",
+       "moreActions": "More actions for {title}",
++      "topFolder": "Folder: {name}",
+       "dock": {
+         "continue": "Continue",
+         "resume": "Resume",
+diff --git a/packages/types/src/book.ts b/packages/types/src/book.ts
+index 351080f..551054f 100644
+--- a/packages/types/src/book.ts
++++ b/packages/types/src/book.ts
+@@ -271,6 +271,8 @@ export type BookCard = {
+    * stands for the whole folder, not for a book, and `id` is a representative book of it.
+    */
+   topFolder?: import("./series").SeriesGroupSummary;
++  /** The top folder of the book, set on search results of a library that groups by top folder. */
++  topFolderName?: string;
+   /** Present when the book is linked with others the viewer can see. Sent only by servers with `book-links`. */
+   linked?: import("./book-link").BookCardLinkInfo;
+ };
+diff --git a/server/src/modules/book/book.repository.top-folder.test.ts b/server/src/modules/book/book.repository.top-folder.test.ts
+index ae3df82..0a36d4e 100644
+--- a/server/src/modules/book/book.repository.top-folder.test.ts
++++ b/server/src/modules/book/book.repository.top-folder.test.ts
+@@ -74,3 +74,49 @@ describe('BookRepository loose books in the collapse queries', () => {
+     expect(sqlOf(execute).match(/loose_books AS MATERIALIZED/g)).toHaveLength(1);
+   });
+ });
++
++describe('BookRepository.findTopFolderNamesByBookIds', () => {
++  function makeChainRepo(rows: { bookId: number; name: string }[]) {
++    const where = vi.fn().mockResolvedValue(rows);
++    const chain = { from: vi.fn(), innerJoin: vi.fn(), where };
++    chain.from.mockReturnValue(chain);
++    chain.innerJoin.mockReturnValue(chain);
++    const select = vi.fn().mockReturnValue(chain);
++    return { select, where, repo: new BookRepository({ select } as never) };
++  }
++
++  it('maps each book to its top folder', async () => {
++    const { repo } = makeChainRepo([
++      { bookId: 1, name: 'Berserk' },
++      { bookId: 2, name: 'Chew' },
++    ]);
++
++    const names = await repo.findTopFolderNamesByBookIds([1, 2, 3]);
++
++    expect(names).toEqual(
++      new Map([
++        [1, 'Berserk'],
++        [2, 'Chew'],
++      ]),
++    );
++  });
++
++  it('reads nothing for no books', async () => {
++    const { select, repo } = makeChainRepo([]);
++
++    expect(await repo.findTopFolderNamesByBookIds([])).toEqual(new Map());
++    expect(select).not.toHaveBeenCalled();
++  });
++
++  it('keeps only books in a folder of a library that groups by top folder', async () => {
++    const { where, repo } = makeChainRepo([]);
++
++    await repo.findTopFolderNamesByBookIds([5]);
++
++    const query = dialect.sqlToQuery(where.mock.calls[0]![0]);
++    expect(query.sql).toContain(`position('/' in`);
++    expect(query.sql).toContain(`->> 'groupByTopFolder' = 'true'`);
++    expect(query.sql).toContain('"books"."id" in');
++    expect(query.params).toContain(5);
++  });
++});
+diff --git a/server/src/modules/book/book.repository.ts b/server/src/modules/book/book.repository.ts
+index c4257ea..ab1f5bc 100644
+--- a/server/src/modules/book/book.repository.ts
++++ b/server/src/modules/book/book.repository.ts
+@@ -37,7 +37,7 @@ import { parsePgTimestamptz } from '../../common/utils/pg-timestamp.utils';
+ import { scanStateInvalidationPaths } from '../../common/utils/scan-state-paths.utils';
+ import { seriesIndexSortKeySql, seriesOrderRankSql, seriesVolumeSortKeySql } from '../../common/utils/series-index-sql.utils';
+ import { hasReachedProgressThreshold } from '../../common/utils/progress-threshold.utils';
+-import { topFolderLibrarySql } from '../../common/utils/top-folder-sql.utils';
++import { hasTopFolderSql, topFolderLibrarySql, topFolderNameSql } from '../../common/utils/top-folder-sql.utils';
+ import { SeriesIdentityService } from '../../common/services/series-identity.service';
+ import { SeriesMembershipService } from '../../common/services/series-membership.service';
+ import { BookQueryBuilder } from './book-query-builder.service';
+@@ -2239,6 +2239,18 @@ export class BookRepository {
+     return row ? { coverAspectRatio: normalizeCoverAspectRatio(row.coverAspectRatio) } : null;
+   }
+ 
++  /** The top folder of each book that sits in one, for libraries that group by top folder; other books are left out. */
++  async findTopFolderNamesByBookIds(bookIds: number[]): Promise<Map<number, string>> {
++    if (bookIds.length === 0) return new Map();
++    const rows = await this.db
++      .select({ bookId: books.id, name: topFolderNameSql() })
++      .from(books)
++      .innerJoin(bookFiles, eq(bookFiles.id, books.primaryFileId))
++      .innerJoin(libraries, eq(libraries.id, books.libraryId))
++      .where(and(inArray(books.id, bookIds), hasTopFolderSql(), topFolderLibrarySql()));
++    return new Map(rows.map((row) => [row.bookId, row.name]));
++  }
++
+   /** A library's top folders by name, the same list and counts as the Series page. */
+   async findTopFolderGroupPage(params: Omit<TopFolderGroupPageParams, 'q' | 'sort'>) {
+     return findTopFolderGroupPage(this.db, { ...params, sort: 'name' });
+diff --git a/server/src/modules/book/book.service.top-folder-name.test.ts b/server/src/modules/book/book.service.top-folder-name.test.ts
+new file mode 100644
+index 0000000..3500a7e
+--- /dev/null
++++ b/server/src/modules/book/book.service.top-folder-name.test.ts
+@@ -0,0 +1,79 @@
++import { beforeEach, describe, expect, it, vi } from 'vitest';
++
++import type { BookCard, BookQuery } from '@bookorbit/types';
++
++import { BookService } from './book.service';
++
++function makeQuery(overrides: Partial<BookQuery> = {}): BookQuery {
++  return { sort: [], pagination: { page: 0, size: 50 }, ...overrides } as BookQuery;
++}
++
++function makeCard(id: number, overrides: Partial<BookCard> = {}): BookCard {
++  return { id, title: `Book ${id}`, ...overrides } as BookCard;
++}
++
++function makeService(names: Map<number, string>) {
++  const findTopFolderNamesByBookIds = vi.fn().mockResolvedValue(names);
++  const service = Object.create(BookService.prototype) as BookService;
++  Object.assign(service, { bookRepo: { findTopFolderNamesByBookIds } });
++  const attach = (cards: BookCard[], query: BookQuery) =>
++    (service as unknown as { attachTopFolderNames(cards: BookCard[], query: BookQuery): Promise<void> }).attachTopFolderNames(cards, query);
++  return { attach, findTopFolderNamesByBookIds };
++}
++
++describe('BookService.attachTopFolderNames', () => {
++  let names: Map<number, string>;
++
++  beforeEach(() => {
++    names = new Map([
++      [1, 'Berserk'],
++      [2, 'Chew'],
++    ]);
++  });
++
++  it('names the top folder of a search result that sits in one', async () => {
++    const { attach } = makeService(names);
++    const cards = [makeCard(1), makeCard(2), makeCard(3)];
++
++    await attach(cards, makeQuery({ q: 'dune' }));
++
++    expect(cards[0]!.topFolderName).toBe('Berserk');
++    expect(cards[1]!.topFolderName).toBe('Chew');
++    expect(cards[2]).not.toHaveProperty('topFolderName');
++  });
++
++  it.each([
++    ['no search', undefined],
++    ['a blank search', '   '],
++  ])('looks nothing up for %s', async (_label, q) => {
++    const { attach, findTopFolderNamesByBookIds } = makeService(names);
++    const cards = [makeCard(1)];
++
++    await attach(cards, makeQuery(q === undefined ? {} : { q }));
++
++    expect(findTopFolderNamesByBookIds).not.toHaveBeenCalled();
++    expect(cards[0]).not.toHaveProperty('topFolderName');
++  });
++
++  it('leaves series stacks and folder cards out of the lookup', async () => {
++    const { attach, findTopFolderNamesByBookIds } = makeService(names);
++    const stack = makeCard(1, { collapsedSeries: { bookCount: 3 } as never });
++    const folder = makeCard(2, { topFolder: { name: 'Chew' } as never });
++    const single = makeCard(3);
++
++    await attach([stack, folder, single], makeQuery({ q: 'a' }));
++
++    expect(findTopFolderNamesByBookIds).toHaveBeenCalledWith([3]);
++    expect(stack).not.toHaveProperty('topFolderName');
++    expect(folder).not.toHaveProperty('topFolderName');
++  });
++
++  it('makes one lookup for the whole page', async () => {
++    const { attach, findTopFolderNamesByBookIds } = makeService(names);
++
++    await attach([makeCard(1), makeCard(2), makeCard(3)], makeQuery({ q: 'a' }));
++
++    expect(findTopFolderNamesByBookIds).toHaveBeenCalledTimes(1);
++    expect(findTopFolderNamesByBookIds).toHaveBeenCalledWith([1, 2, 3]);
++  });
++});
+diff --git a/server/src/modules/book/book.service.ts b/server/src/modules/book/book.service.ts
+index cb619e9..6880bf8 100644
+--- a/server/src/modules/book/book.service.ts
++++ b/server/src/modules/book/book.service.ts
+@@ -1459,6 +1459,7 @@ export class BookService {
+         seriesMembershipRows,
+       );
+       await this.coverStore.enrichCardFaces(cards);
++      await this.attachTopFolderNames(cards, query);
+       await this.attachCardLinks(cards, options?.viewer);
+       const result: BooksPage = {
+         items: cards,
+@@ -1509,6 +1510,7 @@ export class BookService {
+       customMetadataRows,
+     );
+     await this.coverStore.enrichCardFaces(cards);
++    await this.attachTopFolderNames(cards, query);
+     await this.attachCardLinks(cards, options?.viewer);
+     const result: BooksPage = {
+       items: cards,
+@@ -1535,6 +1537,17 @@ export class BookService {
+     return query.collapseLinked === true && (await this.bookRepo.hasCollapsibleLinks(where));
+   }
+ 
++  /** A search result names its top folder, so books of the same title in different folders can be told apart. */
++  private async attachTopFolderNames(cards: BookCard[], query: BookQuery): Promise<void> {
++    if (query.q === undefined || query.q.trim() === '') return;
++    const singles = cards.filter((card) => card.collapsedSeries === undefined && card.topFolder === undefined);
++    const names = await this.bookRepo.findTopFolderNamesByBookIds(singles.map((card) => card.id));
++    for (const card of singles) {
++      const name = names.get(card.id);
++      if (name !== undefined) card.topFolderName = name;
++    }
++  }
++
+   private async attachCardLinks(cards: BookCard[], viewer: RequestUser | undefined): Promise<void> {
+     if (!viewer) return;
+     await attachCardLinks(this.bookRepo, cards, () => this.accessibleBooksWhere(viewer));
