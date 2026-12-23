@@ -1,0 +1,131 @@
+diff --git a/client/src/components/SelectionActionBar.vue b/client/src/components/SelectionActionBar.vue
+index f7c360b..36264ec 100644
+--- a/client/src/components/SelectionActionBar.vue
++++ b/client/src/components/SelectionActionBar.vue
+@@ -140,7 +140,8 @@ const refreshConfirmButton = ref<HTMLButtonElement | null>(null)
+ const embedConfirmOpen = ref(false)
+ const embedConfirmButton = ref<HTMLButtonElement | null>(null)
+ const readingStateOpen = ref(false)
+-const bulkField = ref<BulkEditableField>('publisher')
++const DEFAULT_BULK_FIELD: BulkEditableField = 'seriesName'
++const bulkField = ref<BulkEditableField>(DEFAULT_BULK_FIELD)
+ const fieldValue = ref('')
+ const slots = useSlots()
+ const hasCustomContent = computed(() => Boolean(slots.content))
+@@ -341,7 +342,7 @@ function onLinkSelect(event: Event) {
+ 
+ function resetFieldEditor() {
+   fieldMenuOpen.value = false
+-  bulkField.value = 'publisher'
++  bulkField.value = DEFAULT_BULK_FIELD
+   fieldValue.value = ''
+ }
+ 
+@@ -501,6 +502,21 @@ watch(
+               <TooltipContent side="top">{{ t('components.selectionActionBar.openMetadataEditor') }}</TooltipContent>
+             </Tooltip>
+ 
++            <Tooltip v-if="canEditMetadata">
++              <TooltipTrigger as-child>
++                <button
++                  data-testid="action-bulk-set-field"
++                  :disabled="count === 0"
++                  :class="[BTN_ICON, count > 0 ? BTN_PRIMARY : BTN_DISABLED]"
++                  :aria-label="t('components.selectionActionBar.setField')"
++                  @click="openFieldEditor"
++                >
++                  <SquarePen :size="ICON_SIZE" />
++                </button>
++              </TooltipTrigger>
++              <TooltipContent side="top">{{ t('components.selectionActionBar.setField') }}</TooltipContent>
++            </Tooltip>
++
+             <Tooltip v-if="canEditMetadata && !queryScoped">
+               <TooltipTrigger as-child>
+                 <button
+@@ -597,11 +613,6 @@ watch(
+                     </DropdownMenuTrigger>
+                     <DropdownMenuContent side="top" align="center" class="w-56">
+                       <template v-if="canEditMetadata">
+-                        <DropdownMenuItem data-testid="action-bulk-set-field" @click="openFieldEditor">
+-                          <SquarePen :size="14" />
+-                          <span>{{ t('components.selectionActionBar.setField') }}</span>
+-                        </DropdownMenuItem>
+-                        <DropdownMenuSeparator />
+                         <DropdownMenuItem data-testid="action-bulk-refresh-metadata" @click="onRefreshMetadata">
+                           <RefreshCw :size="14" />
+                           <span>{{ t('components.selectionActionBar.refreshMetadata') }}</span>
+diff --git a/client/src/components/__tests__/SelectionActionBar.spec.ts b/client/src/components/__tests__/SelectionActionBar.spec.ts
+index 46bd3ff..caa10ad 100644
+--- a/client/src/components/__tests__/SelectionActionBar.spec.ts
++++ b/client/src/components/__tests__/SelectionActionBar.spec.ts
+@@ -278,6 +278,69 @@ describe('SelectionActionBar demo restriction', () => {
+     expect(wrapper.emitted('set-field')?.[0]).toEqual(['language', 'fr'])
+   })
+ 
++  it('renders Set field as a direct bar button, not inside the more menu', () => {
++    const wrapper = mountBar()
++    const setField = wrapper.find('[data-testid="action-bulk-set-field"]')
++    expect(setField.exists()).toBe(true)
++    expect(wrapper.findAll('[data-testid="action-bulk-set-field"]')).toHaveLength(1)
++    expect(setField.attributes('aria-label')).toBe('Set field')
++
++    const menuContent = wrapper.find('[data-testid="action-bulk-refresh-metadata"]').element.parentElement
++    expect(menuContent).not.toBeNull()
++    expect(menuContent!.contains(setField.element)).toBe(false)
++    expect(menuContent!.querySelector('[data-testid="action-bulk-set-field"]')).toBeNull()
++  })
++
++  it('disables the Set field button when nothing is selected', () => {
++    const wrapper = mount(SelectionActionBar, {
++      props: { visible: true, count: 0, inCollection: false, inFlight: null },
++      global: globalStubs,
++    })
++    expect(wrapper.find('[data-testid="action-bulk-set-field"]').attributes('disabled')).toBeDefined()
++  })
++
++  it('defaults the field editor to Series and applies without touching the select', async () => {
++    const wrapper = mountBar()
++    await wrapper.find('[data-testid="action-bulk-set-field"]').trigger('click')
++    await nextTick()
++
++    expect((wrapper.find('select').element as HTMLSelectElement).value).toBe('seriesName')
++
++    await wrapper.find('input').setValue('My Series')
++    await wrapper
++      .findAll('button')
++      .find((btn) => btn.text() === 'Apply')
++      ?.trigger('click')
++
++    expect(wrapper.emitted('set-field')?.[0]).toEqual(['seriesName', 'My Series'])
++  })
++
++  it('resets the field editor to Series after applying and after visibility toggles', async () => {
++    const wrapper = mountBar()
++    await wrapper.find('[data-testid="action-bulk-set-field"]').trigger('click')
++    await nextTick()
++    await wrapper.find('select').setValue('language')
++    await wrapper.find('input').setValue('fr')
++    await wrapper
++      .findAll('button')
++      .find((btn) => btn.text() === 'Apply')
++      ?.trigger('click')
++    await nextTick()
++
++    await wrapper.find('[data-testid="action-bulk-set-field"]').trigger('click')
++    await nextTick()
++    expect((wrapper.find('select').element as HTMLSelectElement).value).toBe('seriesName')
++
++    await wrapper.find('select').setValue('genres')
++    await wrapper.setProps({ visible: false })
++    await nextTick()
++    await wrapper.setProps({ visible: true })
++    await nextTick()
++    await wrapper.find('[data-testid="action-bulk-set-field"]').trigger('click')
++    await nextTick()
++    expect((wrapper.find('select').element as HTMLSelectElement).value).toBe('seriesName')
++  })
++
+   it('clears numeric fields when the field editor input is blank', async () => {
+     const wrapper = mountBar()
+     await wrapper.find('[data-testid="action-bulk-set-field"]').trigger('click')

@@ -1,0 +1,34 @@
+diff --git a/packages/types/src/koreader.ts b/packages/types/src/koreader.ts
+--- a/packages/types/src/koreader.ts
++++ b/packages/types/src/koreader.ts
+@@ -223,7 +223,15 @@ export interface KoreaderCatalogRelatedSection {
+   books: KoreaderCatalogRelatedBook[];
+ }
+ 
++export interface KoreaderCatalogSeriesMembership {
++  seriesId: number;
++  seriesName: string;
++  seriesIndex: SeriesIndex | null;
++}
++
+ export interface KoreaderCatalogBookDetail extends KoreaderCatalogBookListItem {
++  /** Every series the book belongs to, in display order (includes the primary one). */
++  seriesMemberships: KoreaderCatalogSeriesMembership[];
+   subtitle: string | null;
+   description: string | null;
+   publisher: string | null;
+diff --git a/server/src/modules/koreader/koreader-catalog.service.ts b/server/src/modules/koreader/koreader-catalog.service.ts
+--- a/server/src/modules/koreader/koreader-catalog.service.ts
++++ b/server/src/modules/koreader/koreader-catalog.service.ts
+@@ -1285,6 +1285,11 @@ export class KoreaderCatalogService {
+       seriesId: detail.seriesId,
+       seriesName: detail.seriesName,
+       seriesIndex: detail.seriesIndex,
++      seriesMemberships: (detail.seriesMemberships ?? []).map((m) => ({
++        seriesId: m.seriesId,
++        seriesName: m.seriesName,
++        seriesIndex: m.seriesIndex,
++      })),
+       progressPercentage: progress?.percentage ?? null,
+       lastReadAt: progress?.lastReadAt ?? null,
+       readStatus: detail.readStatus?.status ?? null,
