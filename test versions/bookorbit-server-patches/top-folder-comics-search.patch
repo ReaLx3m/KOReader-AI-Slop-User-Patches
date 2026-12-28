@@ -1,0 +1,445 @@
+diff --git a/client/src/features/book/composables/useGlobalSearch.ts b/client/src/features/book/composables/useGlobalSearch.ts
+index f51ed54fb..26d5214aa 100644
+--- a/client/src/features/book/composables/useGlobalSearch.ts
++++ b/client/src/features/book/composables/useGlobalSearch.ts
+@@ -13,6 +13,8 @@ export interface GlobalSearchOptions {
+    * such as matching a device's book or a replacement, leaves it off.
+    */
+   collapseLinked?: boolean
++  /** For a caller that lists top folders separately: a folder name alone does not make its books match. */
++  skipTopFolderNameMatches?: boolean
+ }
+ 
+ export function useGlobalSearch(query: Ref<string>, options: GlobalSearchOptions = {}) {
+@@ -43,6 +45,7 @@ export function useGlobalSearch(query: Ref<string>, options: GlobalSearchOptions
+         sort: [{ field: 'title', dir: 'asc' }],
+         pagination: { page, size: GLOBAL_SEARCH_PAGE_SIZE },
+         ...(options.collapseLinked ? { collapseLinked: true } : {}),
++        ...(options.skipTopFolderNameMatches ? { skipTopFolderNameMatches: true } : {}),
+       }
+       const res = await api('/api/v1/books/query', {
+         method: 'POST',
+diff --git a/client/src/features/command-palette/components/CommandPalette.vue b/client/src/features/command-palette/components/CommandPalette.vue
+index 1486edd41..f0495714a 100644
+--- a/client/src/features/command-palette/components/CommandPalette.vue
++++ b/client/src/features/command-palette/components/CommandPalette.vue
+@@ -13,6 +13,7 @@ import AuthorPortrait from '@/features/author/components/AuthorPortrait.vue'
+ import BookCoverImage from '@/features/book/components/BookCoverImage.vue'
+ import BookFolderLabel from '@/features/book/components/BookFolderLabel.vue'
+ import BookFormatChip from '@/features/book/components/BookFormatChip.vue'
++import { topFolderFacts } from '@/features/book/lib/top-folder-facts'
+ import { cardEditionCount } from '@/features/book/lib/book-editions'
+ import { bookFormatEntries } from '@/features/book/lib/book-formats'
+ import BookUploadModal from '@/features/library/components/BookUploadModal.vue'
+@@ -119,6 +120,11 @@ function itemLocation(item: PaletteItem): RouteLocationRaw | null {
+       return { name: 'author-detail', params: { id: item.author.id } }
+     case 'series':
+       return seriesLocation(item.series.id, item.series.kind)
++    case 'comic':
++      // A folder holding one series opens that series; otherwise the Series page lists the folder's series.
++      return item.comic.singleSeriesId === null
++        ? { name: 'series', query: { group: item.comic.name } }
++        : { name: 'series-detail', params: { seriesId: item.comic.singleSeriesId } }
+     case 'place':
+     case 'setting':
+       return item.to
+@@ -458,6 +464,28 @@ const highlightClass = 'rounded-[2px] bg-(--shell-accent-tint) font-semibold tex
+                 <BookDockStatusBadge :status="item.file.status" class="shrink-0" />
+               </template>
+ 
++              <template v-else-if="item.kind === 'comic'">
++                <span class="relative h-12 w-8 shrink-0">
++                  <span class="absolute inset-0 translate-x-[3px] translate-y-[3px] rounded-[2px] border border-border bg-muted" aria-hidden="true" />
++                  <BookCoverImage
++                    v-if="item.comic.coverBookIds[0]"
++                    :book-id="item.comic.coverBookIds[0]"
++                    type="thumbnail"
++                    class="relative h-12 w-8 rounded-[2px] bg-muted object-cover"
++                    alt=""
++                  />
++                </span>
++                <span class="min-w-0 flex-1">
++                  <span class="block truncate text-[14px] font-medium text-foreground">
++                    <template v-for="(seg, i) in segments(item.comic.name)" :key="i">
++                      <span v-if="seg.match" :class="highlightClass">{{ seg.text }}</span>
++                      <template v-else>{{ seg.text }}</template>
++                    </template>
++                  </span>
++                  <span class="mt-0.5 block truncate text-[13px] text-muted-foreground">{{ topFolderFacts(item.comic, t) }}</span>
++                </span>
++              </template>
++
+               <template v-else-if="item.kind === 'author'">
+                 <span class="size-8 shrink-0 overflow-hidden rounded-full bg-muted">
+                   <AuthorPortrait :author="item.author" shape="circle" :show-source-badge="false" />
+diff --git a/client/src/features/command-palette/composables/__tests__/useCommandPaletteResults.spec.ts b/client/src/features/command-palette/composables/__tests__/useCommandPaletteResults.spec.ts
+index 52c48be6f..408014061 100644
+--- a/client/src/features/command-palette/composables/__tests__/useCommandPaletteResults.spec.ts
++++ b/client/src/features/command-palette/composables/__tests__/useCommandPaletteResults.spec.ts
+@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
+   bookTotal: null as unknown as import('vue').Ref<number>,
+   fetchAuthors: vi.fn<(params: unknown) => Promise<unknown>>(),
+   fetchSeries: vi.fn<(params: unknown) => Promise<unknown>>(),
++  fetchSeriesGroups: vi.fn<(params: unknown) => Promise<unknown>>(),
+   api: vi.fn<(url: string, init?: RequestInit) => Promise<unknown>>(),
+   toggleTheme: vi.fn<() => void>(),
+ }))
+@@ -101,7 +102,7 @@ vi.mock('@/features/book/composables/useGlobalSearch', async () => {
+ })
+ 
+ vi.mock('@/features/author/api/author', () => ({ fetchAuthors: mocks.fetchAuthors }))
+-vi.mock('@/features/series/api/series', () => ({ fetchSeries: mocks.fetchSeries }))
++vi.mock('@/features/series/api/series', () => ({ fetchSeries: mocks.fetchSeries, fetchSeriesGroups: mocks.fetchSeriesGroups }))
+ vi.mock('@/stores/theme', () => ({ useThemeStore: () => ({ resolvedTheme: 'dark', toggleTheme: mocks.toggleTheme }) }))
+ 
+ function book(id: number, title: string): BookCard {
+@@ -119,6 +120,7 @@ function setup() {
+ 
+ describe('useCommandPaletteResults', () => {
+   beforeEach(() => {
++    mocks.fetchSeriesGroups.mockReset().mockResolvedValue({ items: [], total: 0 })
+     vi.useFakeTimers()
+     vi.clearAllMocks()
+     mocks.permissions.clear()
+@@ -292,3 +294,32 @@ describe('useCommandPaletteResults', () => {
+     expect(mocks.toggleTheme).toHaveBeenCalledOnce()
+   })
+ })
++
++describe('useCommandPaletteResults comics', () => {
++  const alanFord = { name: 'Alan Ford', seriesCount: 1, bookCount: 3, coverBookIds: [1], lastAddedAt: null, singleSeriesId: 7 }
++
++  beforeEach(() => {
++    vi.useFakeTimers()
++    mocks.books = ref([])
++    mocks.bookTotal = ref(0)
++    mocks.permissions.clear()
++    mocks.fetchAuthors.mockReset().mockResolvedValue({ items: [], total: 0 })
++    mocks.fetchSeries.mockReset().mockResolvedValue({ items: [], total: 0 })
++    mocks.fetchSeriesGroups.mockReset().mockResolvedValue({ items: [alanFord], total: 1 })
++  })
++
++  afterEach(() => vi.useRealTimers())
++
++  it('lists matching top folders above the books, with their own tab', async () => {
++    mocks.books.value = [book(1, 'Alan Ford Special')]
++    mocks.bookTotal.value = 1
++    const { query, sections, tabs } = setup()
++    query.value = 'alan ford'
++    await nextTick()
++    await vi.advanceTimersByTimeAsync(300)
++
++    expect(sections.value.slice(0, 2).map((section) => section.id)).toEqual(['comics', 'books'])
++    expect(sections.value[0]!.items[0]).toMatchObject({ kind: 'comic', comic: alanFord })
++    expect(tabs.value.map((option) => option.id)).toContain('comics')
++  })
++})
+diff --git a/client/src/features/command-palette/composables/useCommandPaletteResults.ts b/client/src/features/command-palette/composables/useCommandPaletteResults.ts
+index dc3e19d60..ce13630cc 100644
+--- a/client/src/features/command-palette/composables/useCommandPaletteResults.ts
++++ b/client/src/features/command-palette/composables/useCommandPaletteResults.ts
+@@ -2,7 +2,7 @@ import { computed, ref, watch, type Component, type Ref } from 'vue'
+ import { useI18n } from 'vue-i18n'
+ import type { RouteLocationRaw } from 'vue-router'
+ import { Moon, Settings, SlidersHorizontal, Sparkles, Sun, Upload } from '@lucide/vue'
+-import type { AuthorSummary, BookCard, BookDockFile, DashboardScrollerBatchResponse, SeriesSummary } from '@bookorbit/types'
++import type { AuthorSummary, BookCard, BookDockFile, DashboardScrollerBatchResponse, SeriesGroupSummary, SeriesSummary } from '@bookorbit/types'
+ import { api } from '@/lib/api'
+ import { entityCount, type CountableEntity } from '@/lib/entity-count'
+ import { formatNumber } from '@/i18n/formatters'
+@@ -16,7 +16,7 @@ import { useBookRequestVisibility } from '@/features/book-requests/composables/u
+ import { useGlobalSearch } from '@/features/book/composables/useGlobalSearch'
+ import { useCollections } from '@/features/collection/composables/useCollections'
+ import { useLibraries } from '@/features/library/composables/useLibraries'
+-import { fetchSeries } from '@/features/series/api/series'
++import { fetchSeries, fetchSeriesGroups } from '@/features/series/api/series'
+ import { searchSettingsNav, visibleSettingsNav } from '@/features/settings/lib/settings-nav'
+ import { useSmartScopes } from '@/features/smart-scope/composables/useSmartScopes'
+ import { useThemeStore } from '@/stores/theme'
+@@ -25,13 +25,14 @@ import { rankBooks } from '../lib/rank'
+ 
+ export const PALETTE_MIN_QUERY = 2
+ 
+-export type PaletteTab = 'all' | 'dock' | 'books' | 'authors' | 'series' | 'settings'
++export type PaletteTab = 'all' | 'dock' | 'comics' | 'books' | 'authors' | 'series' | 'settings'
+ 
+ export type PaletteItem =
+   | { kind: 'book'; key: string; book: BookCard }
+   | { kind: 'dockFile'; key: string; file: BookDockFile }
+   | { kind: 'reading'; key: string; book: BookCard }
+   | { kind: 'author'; key: string; author: AuthorSummary }
++  | { kind: 'comic'; key: string; comic: SeriesGroupSummary }
+   | { kind: 'series'; key: string; series: SeriesSummary }
+   | { kind: 'place'; key: string; label: string; icon: Component | string; fallbackIcon?: Component; meta: string; to: RouteLocationRaw }
+   | { kind: 'setting'; key: string; label: string; groupLabel: string; description: string; icon: Component; to: RouteLocationRaw }
+@@ -51,7 +52,7 @@ export interface PaletteTabOption {
+   count?: number
+ }
+ 
+-const ALL_TAB_LIMITS = { books: 5, authors: 3, series: 3, places: 5, settings: 4, actions: 3 } as const
++const ALL_TAB_LIMITS = { comics: 5, books: 5, authors: 3, series: 3, places: 5, settings: 4, actions: 3 } as const
+ const TAB_PAGE_SIZE = 20
+ const ENTITY_DEBOUNCE_MS = 250
+ const CONTINUE_READING_LIMIT = 4
+@@ -98,8 +99,10 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
+   const dock = usePaletteDockSearch(computed(() => (isOpen.value && searchingDock.value && isSearching.value ? trimmed.value : '')))
+ 
+   // One result per title: linked books (an ebook and its audiobook) share a row.
+-  const books = useGlobalSearch(libraryQuery, { collapseLinked: true })
++  const books = useGlobalSearch(libraryQuery, { collapseLinked: true, skipTopFolderNameMatches: true })
+ 
++  const comics = ref<SeriesGroupSummary[]>([])
++  const comicTotal = ref(0)
+   const authors = ref<AuthorSummary[]>([])
+   const authorTotal = ref(0)
+   const series = ref<SeriesSummary[]>([])
+@@ -109,11 +112,14 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
+   let entityGeneration = 0
+ 
+   async function loadEntities(q: string, generation: number) {
+-    const [authorResult, seriesResult] = await Promise.allSettled([
++    const [comicResult, authorResult, seriesResult] = await Promise.allSettled([
++      fetchSeriesGroups({ q, page: 0, size: TAB_PAGE_SIZE, sort: 'name', order: 'asc' }),
+       fetchAuthors({ q, page: 0, size: TAB_PAGE_SIZE, sort: 'name', order: 'asc' }),
+       fetchSeries({ q, page: 0, size: TAB_PAGE_SIZE, sort: 'name', order: 'asc' }),
+     ])
+     if (generation !== entityGeneration) return
++    comics.value = comicResult.status === 'fulfilled' ? comicResult.value.items : []
++    comicTotal.value = comicResult.status === 'fulfilled' ? comicResult.value.total : 0
+     authors.value = authorResult.status === 'fulfilled' ? authorResult.value.items : []
+     authorTotal.value = authorResult.status === 'fulfilled' ? authorResult.value.total : 0
+     series.value = seriesResult.status === 'fulfilled' ? seriesResult.value.items : []
+@@ -124,6 +130,8 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
+   watch(libraryQuery, (q) => {
+     if (entityTimer) clearTimeout(entityTimer)
+     entityGeneration += 1
++    comics.value = []
++    comicTotal.value = 0
+     authors.value = []
+     series.value = []
+     authorTotal.value = 0
+@@ -264,6 +272,7 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
+     if (!isSearching.value) return canSearchDock.value ? [library, ...dockTabs] : []
+     if (searchingDock.value) return [library, ...dockTabs]
+     const options = [
++      { id: 'comics', label: t('commandPalette.tabs.comics'), count: comicTotal.value },
+       { id: 'books', label: t('commandPalette.tabs.books'), count: books.bookTotal.value },
+       { id: 'authors', label: t('commandPalette.tabs.authors'), count: authorTotal.value },
+       { id: 'series', label: t('commandPalette.tabs.series'), count: seriesTotal.value },
+@@ -306,9 +315,11 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
+     }
+ 
+     const bookItems: PaletteItem[] = books.results.value.map((book) => ({ kind: 'book', key: `book:${book.id}`, book }))
++    const comicItems: PaletteItem[] = comics.value.map((comic) => ({ kind: 'comic', key: `comic:${comic.name}`, comic }))
+     const authorItems: PaletteItem[] = authors.value.map((author) => ({ kind: 'author', key: `author:${author.id}`, author }))
+     const seriesItems: PaletteItem[] = series.value.map((entry) => ({ kind: 'series', key: `series:${entry.id}`, series: entry }))
+ 
++    if (tab.value === 'comics') return [{ id: 'comics', label: t('commandPalette.sections.comics'), count: comicTotal.value, items: comicItems }]
+     if (tab.value === 'books') return [{ id: 'books', label: t('commandPalette.sections.books'), count: books.bookTotal.value, items: bookItems }]
+     if (tab.value === 'authors') return [{ id: 'authors', label: t('commandPalette.sections.authors'), count: authorTotal.value, items: authorItems }]
+     if (tab.value === 'series') return [{ id: 'series', label: t('commandPalette.sections.series'), count: seriesTotal.value, items: seriesItems }]
+@@ -316,6 +327,11 @@ export function useCommandPaletteResults(query: Ref<string>, tab: Ref<PaletteTab
+       return [{ id: 'settings', label: t('commandPalette.sections.settings'), count: settingsHits.value.length, items: settingsHits.value }]
+ 
+     const result: PaletteSection[] = []
++    if (comicItems.length) {
++      const items = comicItems.slice(0, ALL_TAB_LIMITS.comics)
++      if (comicTotal.value > ALL_TAB_LIMITS.comics) items.push(moreRow(t('commandPalette.showAllComics', { count: comicTotal.value }), 'comics'))
++      result.push({ id: 'comics', label: t('commandPalette.sections.comics'), count: comicTotal.value, items })
++    }
+     if (bookItems.length) {
+       const ranked = rankBooks(books.results.value, trimmed.value).slice(0, ALL_TAB_LIMITS.books)
+       const items: PaletteItem[] = ranked.map((book) => ({ kind: 'book', key: `book:${book.id}`, book }))
+diff --git a/client/src/locales/en.json b/client/src/locales/en.json
+index 573eb658e..7657b7b85 100644
+--- a/client/src/locales/en.json
++++ b/client/src/locales/en.json
+@@ -20575,6 +20575,7 @@
+     "clear": "Clear search",
+     "tabs": {
+       "all": "All",
++      "comics": "Comics",
+       "books": "Books",
+       "authors": "Authors",
+       "series": "Series",
+@@ -20582,6 +20583,7 @@
+     },
+     "sections": {
+       "continueReading": "Continue Reading",
++      "comics": "Comics",
+       "goTo": "Go to",
+       "actions": "Actions",
+       "books": "Books",
+@@ -20599,6 +20601,7 @@
+       "setting": "Setting",
+       "magazine": "Magazine"
+     },
++    "showAllComics": "{count, plural, one {Show # comic} other {Show all # comics}}",
+     "showAllBooks": "{count, plural, one {Show # book} other {Show all # books}}",
+     "showAllAuthors": "{count, plural, one {Show # author} other {Show all # authors}}",
+     "showAllSeries": "{count, plural, one {Show # series} other {Show all # series}}",
+diff --git a/packages/types/src/query.ts b/packages/types/src/query.ts
+index 4fbf681ff..346068be3 100644
+--- a/packages/types/src/query.ts
++++ b/packages/types/src/query.ts
+@@ -461,6 +461,8 @@ export type BookQuery = {
+    * clients never send it, so their lists keep every book.
+    */
+   collapseLinked?: boolean;
++  /** For a search that lists top folders separately: a series named after a book's top folder is not a match. */
++  skipTopFolderNameMatches?: boolean;
+   q?: string;
+   /**
+    * Shuffle seed for the `random` sort field. Every page of one listing must send the same
+diff --git a/server/src/common/utils/top-folder-sql.utils.ts b/server/src/common/utils/top-folder-sql.utils.ts
+index 00cc0ba2f..eed6d7776 100644
+--- a/server/src/common/utils/top-folder-sql.utils.ts
++++ b/server/src/common/utils/top-folder-sql.utils.ts
+@@ -1,4 +1,4 @@
+-import { SQL, sql } from 'drizzle-orm';
++import { AnyColumn, SQL, sql } from 'drizzle-orm';
+ 
+ import { bookFiles, bookMetadata, books, bookSeriesMemberships, libraries } from '../../db/schema';
+ 
+@@ -24,6 +24,22 @@ export function hasTopFolderSql(): SQL {
+   return sql`position('/' in ${bookFiles.relPath}) > 0`;
+ }
+ 
++/**
++ * False when `seriesName` only repeats the name of the book's top folder, in a library that groups by top folder.
++ * `bookId` must be a column of the surrounding query other than one of `books`, which the lookup reads itself.
++ */
++export function seriesNameNotTopFolderSql(seriesName: AnyColumn, bookId: AnyColumn): SQL {
++  return sql`NOT EXISTS (
++      SELECT 1 FROM ${books}
++      INNER JOIN ${bookFiles} ON ${bookFiles.id} = ${books.primaryFileId}
++      INNER JOIN ${libraries} ON ${libraries.id} = ${books.libraryId}
++      WHERE ${books.id} = ${bookId}
++        AND ${hasTopFolderSql()}
++        AND lower(btrim(${seriesName})) = lower(btrim(${topFolderNameSql()}))
++        AND ${topFolderLibrarySql()}
++    )`;
++}
++
+ /** A book in `group`; the correlated lookup keeps the caller's own joins as they are. */
+ export function inTopFolderSql(group: string): SQL {
+   return sql`EXISTS (
+diff --git a/server/src/modules/book/book-query-builder.service.ts b/server/src/modules/book/book-query-builder.service.ts
+index fa2f80d3e..846a5f53a 100644
+--- a/server/src/modules/book/book-query-builder.service.ts
++++ b/server/src/modules/book/book-query-builder.service.ts
+@@ -35,6 +35,7 @@ import { seriesHasGapsSql } from '../../db/series-gaps-sql';
+ import { isDateKey, resolveTimeZone, toDateKeyInTimeZone } from '../../common/utils/timezone.utils';
+ import { excludeAudioOnlyBooks } from '../../common/utils/audio-only-book-sql.utils';
+ import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
++import { seriesNameNotTopFolderSql } from '../../common/utils/top-folder-sql.utils';
+ import { accentInsensitiveIlike, buildSearchPattern, escapeLikePattern } from '../../common/utils/accent-insensitive-search.utils';
+ import { compareSeriesIndexSql, seriesIndexSortKey, seriesIndexOrderBySql, seriesVolumeSortKey } from '../../common/utils/series-index-sql.utils';
+ import { seriesUnitRank } from '../../common/utils/series-unit.utils';
+@@ -118,6 +119,7 @@ export class BookQueryBuilder {
+       userId?: number;
+       q?: string;
+       matchAllTerms?: boolean;
++      skipTopFolderNameMatches?: boolean;
+       timeZone?: string;
+       contentFilters?: ContentFilterRules;
+     },
+@@ -148,7 +150,11 @@ export class BookQueryBuilder {
+     const q = ctx.q?.trim();
+     if (q) {
+       const searchLibraryIds = ctx.implicitLibraryId === undefined ? ctx.accessibleLibraryIds : [ctx.implicitLibraryId];
+-      clauses.push(ctx.matchAllTerms ? this.buildAllTermsSearch(q, searchLibraryIds) : this.buildQuickSearch(q, searchLibraryIds));
++      clauses.push(
++        ctx.matchAllTerms
++          ? this.buildAllTermsSearch(q, searchLibraryIds, ctx.skipTopFolderNameMatches)
++          : this.buildQuickSearch(q, searchLibraryIds, ctx.skipTopFolderNameMatches),
++      );
+     }
+ 
+     if (ctx.contentFilters) {
+@@ -158,23 +164,23 @@ export class BookQueryBuilder {
+     return and(...clauses);
+   }
+ 
+-  buildQuickSearch(q: string, libraryIds: number[]): SQL {
++  buildQuickSearch(q: string, libraryIds: number[], skipTopFolderNameMatches = false): SQL {
+     // Unanchored patterns without a run of three word characters can scan the entire trigram index.
+-    return this.buildSearchPredicate(buildSearchPattern(q), libraryIds, TRIGRAM_TERM.test(q));
++    return this.buildSearchPredicate(buildSearchPattern(q), libraryIds, TRIGRAM_TERM.test(q), skipTopFolderNameMatches);
+   }
+ 
+-  private buildAllTermsSearch(q: string, libraryIds: number[]): SQL {
++  private buildAllTermsSearch(q: string, libraryIds: number[], skipTopFolderNameMatches = false): SQL {
+     const terms = [...new Set(q.split(/\s+/))];
+-    if (terms.length === 1) return this.buildQuickSearch(q, libraryIds);
++    if (terms.length === 1) return this.buildQuickSearch(q, libraryIds, skipTopFolderNameMatches);
+ 
+     // Use one likely selective, indexable term to narrow the candidates. Checking the rest through
+     // one correlated predicate keeps the query plan bounded even when a search contains many words.
+     const byLength = terms.toSorted((a, b) => b.length - a.length);
+     const anchor = byLength.find((term) => TRIGRAM_TERM.test(term)) ?? byLength[0];
+     const remaining = terms.filter((term) => term !== anchor).map(buildSearchPattern);
+-    const termMatches = this.buildSearchPredicate(sql`search_terms.pattern`, libraryIds, false);
++    const termMatches = this.buildSearchPredicate(sql`search_terms.pattern`, libraryIds, false, skipTopFolderNameMatches);
+     return and(
+-      this.buildQuickSearch(anchor, libraryIds),
++      this.buildQuickSearch(anchor, libraryIds, skipTopFolderNameMatches),
+       sql`not exists (
+         select 1 from unnest(${sql.param(remaining)}::text[]) as search_terms(pattern)
+         where (${termMatches}) is not true
+@@ -182,11 +188,14 @@ export class BookQueryBuilder {
+     )!;
+   }
+ 
+-  private buildSearchPredicate(pattern: string | SQL, libraryIds: number[], useTrigramSearch: boolean): SQL {
++  private buildSearchPredicate(pattern: string | SQL, libraryIds: number[], useTrigramSearch: boolean, skipTopFolderNameMatches: boolean): SQL {
+     const metadataPredicates = [
+       accentInsensitiveIlike(bookMetadata.title, pattern),
+       accentInsensitiveIlike(bookMetadata.subtitle, pattern),
+-      accentInsensitiveIlike(bookMetadata.seriesName, pattern),
++      and(
++        accentInsensitiveIlike(bookMetadata.seriesName, pattern),
++        skipTopFolderNameMatches ? seriesNameNotTopFolderSql(bookMetadata.seriesName, bookMetadata.bookId) : undefined,
++      )!,
+     ];
+     const authorMatches = this.db
+       .select({ bookId: bookAuthors.bookId })
+@@ -197,7 +206,13 @@ export class BookQueryBuilder {
+       .select({ bookId: bookSeriesMemberships.bookId })
+       .from(bookSeriesMemberships)
+       .innerJoin(bookSeries, eq(bookSeries.id, bookSeriesMemberships.seriesId))
+-      .where(and(accentInsensitiveIlike(bookSeries.name, pattern), useTrigramSearch ? undefined : eq(bookSeriesMemberships.bookId, books.id)));
++      .where(
++        and(
++          accentInsensitiveIlike(bookSeries.name, pattern),
++          skipTopFolderNameMatches ? seriesNameNotTopFolderSql(bookSeries.name, bookSeriesMemberships.bookId) : undefined,
++          useTrigramSearch ? undefined : eq(bookSeriesMemberships.bookId, books.id),
++        ),
++      );
+     const narratorMatches = this.db
+       .select({ bookId: bookNarrators.bookId })
+       .from(bookNarrators)
+diff --git a/server/src/modules/book/book.service.ts b/server/src/modules/book/book.service.ts
+index ab839824e..a9a859218 100644
+--- a/server/src/modules/book/book.service.ts
++++ b/server/src/modules/book/book.service.ts
+@@ -1423,6 +1423,7 @@ export class BookService {
+       userId: user.id,
+       q: query.q,
+       ...(matchAllTerms ? { matchAllTerms } : {}),
++      skipTopFolderNameMatches: query.skipTopFolderNameMatches,
+       timeZone,
+       contentFilters: this.isSuperuser(user) ? undefined : user.contentFilters,
+     });
+diff --git a/server/src/modules/book/pipes/book-query.pipe.ts b/server/src/modules/book/pipes/book-query.pipe.ts
+index 1a687226e..22e75920c 100644
+--- a/server/src/modules/book/pipes/book-query.pipe.ts
++++ b/server/src/modules/book/pipes/book-query.pipe.ts
+@@ -11,6 +11,7 @@ const sortFieldSchema = z.custom<SortField>((value) => typeof value === 'string'
+ const bookQuerySchema = z.object({
+   collapseSeries: z.boolean().optional(),
+   collapseLinked: z.boolean().optional(),
++  skipTopFolderNameMatches: z.boolean().optional(),
+   topFolderGroups: z.boolean().optional(),
+   group: z.string().min(1).max(500).optional(),
+   filter: groupRuleSchema(5).optional(),

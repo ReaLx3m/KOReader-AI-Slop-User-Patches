@@ -1,0 +1,74 @@
+diff --git a/packages/types/src/koreader.ts b/packages/types/src/koreader.ts
+index cb8bb0750..eb9c7cf54 100644
+--- a/packages/types/src/koreader.ts
++++ b/packages/types/src/koreader.ts
+@@ -351,6 +351,8 @@ export interface KoreaderCatalogBookListItem {
+    * downloaded through every other edit. Null without a cover, absent from servers that predate it.
+    */
+   coverVersion?: string | null;
++  /** Null when the book has no known page count. */
++  pageCount: number | null;
+   /** Only on the dashboard's finishedThisYear entries: the reader's local day the book was finished. */
+   finishedOn?: string | null;
+ }
+diff --git a/server/src/modules/koreader/koreader-catalog.service.test.ts b/server/src/modules/koreader/koreader-catalog.service.test.ts
+index 56d6fdaa5..21fcec9a6 100644
+--- a/server/src/modules/koreader/koreader-catalog.service.test.ts
++++ b/server/src/modules/koreader/koreader-catalog.service.test.ts
+@@ -432,6 +432,7 @@ describe('KoreaderCatalogService', () => {
+           publisher: 'Ace',
+           isbn13: null,
+           hasCover: true,
++          pageCount: 412,
+           authors: ['Frank Herbert'],
+           files: [{ id: 100, format: 'epub' }],
+         },
+@@ -471,6 +472,8 @@ describe('KoreaderCatalogService', () => {
+     expect(dashboard.totalBooks).toBe(99);
+     expect(dashboard.continueReading[0]).toEqual(expect.objectContaining({ id: 10, progressPercentage: 47.4, readStatus: 'reading' }));
+     expect(dashboard.discover[0]).toEqual(expect.objectContaining({ id: 22, title: 'Neuromancer' }));
++    expect(dashboard.continueReading[0]?.pageCount).toBe(412);
++    expect(dashboard.discover[0]?.pageCount).toBeNull();
+     expect(dashboard.readingGoal).toEqual({ goalBooks: 24, completedBooks: 6, year: 2026 });
+     expect(dashboard.readingStreak.currentStreak).toBe(4);
+     expect(dashboard.highlightOfTheDay?.bookId).toBe(10);
+diff --git a/server/src/modules/koreader/koreader-catalog.service.ts b/server/src/modules/koreader/koreader-catalog.service.ts
+index 71b5daffb..1396276c6 100644
+--- a/server/src/modules/koreader/koreader-catalog.service.ts
++++ b/server/src/modules/koreader/koreader-catalog.service.ts
+@@ -1293,6 +1293,7 @@ export class KoreaderCatalogService {
+       readStatus,
+       formats,
+       hasCover: entry.hasCover,
++      pageCount: entry.pageCount ?? null,
+       thumbnailUrl: entry.hasCover ? `${CATALOG_BASE}/books/${entry.id}/thumbnail` : null,
+       detailUrl: `${CATALOG_BASE}/books/${entry.id}`,
+       addedAt: entry.addedAt.toISOString(),
+diff --git a/server/src/modules/opds/opds-book.service.ts b/server/src/modules/opds/opds-book.service.ts
+index 3d14e9d6c..9da1bf465 100644
+--- a/server/src/modules/opds/opds-book.service.ts
++++ b/server/src/modules/opds/opds-book.service.ts
+@@ -377,6 +377,7 @@ export interface OpdsBookEntry {
+   publisher: string | null;
+   isbn13: string | null;
+   hasCover: boolean;
++  pageCount?: number | null;
+   authors: string[];
+   allFiles?: { id: number; format: string; mediaOverlayAvailable: boolean; contentVersion: string }[];
+   files: { id: number; format: string }[];
+@@ -1990,6 +1991,7 @@ export class OpdsBookService {
+           isbn13: bookMetadata.isbn13,
+           coverSource: bookMetadata.coverSource,
+           coverUpdatedAt: bookMetadata.coverUpdatedAt,
++          pageCount: bookMetadata.pageCount,
+           primaryFileId: books.primaryFileId,
+           formatPriority: libraries.formatPriority,
+         })
+@@ -2071,6 +2073,7 @@ export class OpdsBookService {
+           publisher: row.publisher,
+           isbn13: row.isbn13,
+           hasCover: row.coverSource !== null,
++          pageCount: row.pageCount,
+           authors: authorsByBook.get(row.id) ?? [],
+           files: filesByBook.get(row.id) ?? [],
+           allFiles: allFilesByBook.get(row.id) ?? [],
